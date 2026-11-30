@@ -35,7 +35,17 @@ notebooklm login
 # Session saved to ~/.notebooklm/storage_state.json
 ```
 
-Check auth status: `notebooklm auth check --test`
+Check auth status with the system CA bundle bound to that exact process:
+
+```bash
+SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+notebooklm auth check --test
+```
+
+On hosts behind TLS inspection, apply both inline variables to every retry of `login`, `auth refresh`,
+and `auth check`. A variable exported in another shell, tool, or agent process is not inherited by a
+fresh command. Do not disable certificate verification or assemble throwaway CA bundles.
 
 For headless/CI environments, copy `storage_state.json` from a local machine or set `NOTEBOOKLM_AUTH_JSON` env var.
 
@@ -47,6 +57,8 @@ For headless/CI environments, copy `storage_state.json` from a local machine or 
 | `NOTEBOOKLM_AUTH_JSON` | Inline auth JSON (CI/CD) | — |
 | `NOTEBOOKLM_LOG_LEVEL` | `DEBUG`/`INFO`/`WARNING`/`ERROR` | `WARNING` |
 | `NOTEBOOKLM_DEBUG_RPC` | Enable RPC debug (`1`) | `false` |
+| `SSL_CERT_FILE` | Python/OpenSSL CA bundle; bind inline on TLS-inspection hosts | System bundle |
+| `REQUESTS_CA_BUNDLE` | Requests CA bundle; set to the same trust store as `SSL_CERT_FILE` | System bundle |
 
 ## Core Workflow
 
@@ -274,6 +286,7 @@ notebooklm download report ./review.md
 | Issue | Fix |
 |-------|-----|
 | Auth expired | Run `notebooklm login` again |
+| `CERTIFICATE_VERIFY_FAILED`, `self-signed certificate`, or `Missing Authority Key Identifier` | Rerun with both inline CA variables above, then inspect the issuer and installed system trust bundle; refreshing cookies does not repair a malformed CA chain |
 | `playwright` not found | `pip install "notebooklm-py[browser]"` then `playwright install chromium` |
 | Generation stuck | Use `notebooklm source wait <id>` for pending sources, check `--retry` flag |
 | Partial ID not matching | Use more characters of the notebook ID |
