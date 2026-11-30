@@ -64,26 +64,29 @@ def watcher_snapshot(
     config: Path | None, no_config: bool, reviewers: Sequence[str],
     check_policy: str | None, strict_changes_requested: bool, cursor: Path | None = None,
     require_approval: bool = False,
+    current_head_reviewers: Sequence[str] = (),
 ) -> dict[str, object]:
     watcher = Path(__file__).with_name("pr_watch.py")
     command = [sys.executable, str(watcher), "--mode", "once"]
     if fixture is not None:
-        command.extend(["--no-config", "--fixture", str(fixture)])
+        command.extend(["--fixture", str(fixture)])
     else:
         target = str(repository) if selector is None else f"{repository}={selector}"
         command.extend(["--target", target])
-        if no_config:
-            command.append("--no-config")
-        elif config is not None:
-            command.extend(["--config", str(config)])
-        for reviewer in reviewers:
-            command.extend(["--reviewer", reviewer])
-        if check_policy is not None:
-            command.extend(["--check-policy", check_policy])
-        if strict_changes_requested:
-            command.append("--strict-changes-requested")
-        if require_approval:
-            command.append("--require-approval")
+    if config is not None:
+        command.extend(["--config", str(config)])
+    elif no_config or fixture is not None:
+        command.append("--no-config")
+    for reviewer in reviewers:
+        command.extend(["--reviewer", reviewer])
+    for reviewer in current_head_reviewers:
+        command.extend(["--current-head-reviewer", reviewer])
+    if check_policy is not None:
+        command.extend(["--check-policy", check_policy])
+    if strict_changes_requested:
+        command.append("--strict-changes-requested")
+    if require_approval:
+        command.append("--require-approval")
     if cursor is not None:
         command.extend(["--cursor", str(cursor)])
     result = run(command, repository)
@@ -176,6 +179,7 @@ def argument_parser() -> argparse.ArgumentParser:
         help="CLI-required reviewer from the ready observation; repeatable",
     )
     parser.add_argument("--check-policy", choices=("all", "required"))
+    parser.add_argument("--current-head-reviewer", action="append", help="per-commit reviewer required by the ready observation; repeatable")
     parser.add_argument("--strict-changes-requested", action="store_true")
     parser.add_argument("--require-approval", action="store_true")
     parser.add_argument("--head", required=True, help="observed head for the race guard; a changed head resumes watching")
@@ -212,6 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.strict_changes_requested,
             Path(args.cursor).expanduser().resolve() if args.cursor else None,
             args.require_approval,
+            args.current_head_reviewer or (),
         )
         if snapshot.get("state") == "merged":
             emit(snapshot, args.pretty)

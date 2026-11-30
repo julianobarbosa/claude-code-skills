@@ -76,6 +76,30 @@ class ShipCompletionTests(unittest.TestCase):
         ):
             pr_watch.collect_target(pr_watch.Target(self.repo, pr["url"], "explicit"), settings, runner)
 
+    def test_per_push_reviewer_needs_current_commit_in_watcher_and_lander(self):
+        login = "chatgpt-codex-connector"
+        pr = self.target["pr"]
+        review = {"author": {"login": login + "[bot]"}, "state": "COMMENTED", "commit": {"oid": "old"}}
+        pr.update(reviews=[review], reviewDecision=None,
+                  reactions=[{"content": "THUMBS_UP", "user": {"login": login}}])
+        # Ordinary participation is still distinct from a review on every push.
+        self.assertEqual(self.observe("--reviewer", login)["state"], "ready")
+        config = self.repo / ".pr-completion.json"
+        config.write_text(json.dumps({"currentHeadReviewers": [login]}))
+        pending = self.observe()
+        self.assertEqual(pending["state"], "pending")
+        self.assertEqual(pending["targets"][0]["reviews"]["missingCurrentHeadReviewers"], [login])
+
+        land = [sys.executable, "-B", str(SKILL / "scripts/pr_land.py"), "--fixture", str(self.fixture),
+                "--head", pr["headRefOid"], "--mode", "auto", "--method", "squash", "--dry-run"]
+        for policy in (["--config", str(config)], ["--current-head-reviewer", login]):
+            refused = subprocess.run([*land, *policy], cwd=self.repo, capture_output=True, text=True, timeout=15)
+            self.assertEqual(refused.returncode, 20, refused.stdout + refused.stderr)
+            self.assertIn("state=pending", json.loads(refused.stdout)["errors"][0])
+        review["commit"]["oid"] = pr["headRefOid"]
+        self.assertEqual(self.observe()["state"], "ready")
+        self.assertEqual(self.observe("--require-approval")["state"], "pending")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,6 +31,13 @@ to the PR's **base** repository (including for forks). Read its review policy an
 or an additional approval only when specified. An optional reviewer requested at PR creation isn't a
 required approval. Carry the same policy overrides through observation, acknowledgement and landing.
 
+For a reviewer required **on every push**, put its login in `currentHeadReviewers` in the trusted
+config, or pass `--current-head-reviewer LOGIN` to **both** helpers. This requires a submitted review
+on the exact commit, not necessarily an approval. Use it for Codex or any other reviewer when the
+repository requires incremental review. Upstream `requiredReviewers` / `--reviewer` alone allows
+prior participation and PR-level reactions; those cannot establish a per-commit review. For a bot
+that publishes only check runs, use its required GitHub status check for that guarantee.
+
 ```bash
 S="$SHIP_DIR/scripts"
 STATE="$(git rev-parse --absolute-git-dir)/pr-completion/$PR"
@@ -106,6 +113,6 @@ The Python helpers speak GitHub only. For Azure use the same PR and the coordina
 
 The watcher, lander and landing tests come from [PR Completion v0.4.0](https://github.com/anur4ag/pr-completion/tree/3c73522adc9d48667055278d350c0e76e9b45058)
 ([MIT license](../PR-COMPLETION-LICENSE.txt)). Ship adapts the four upstream workflows into this
-entry point. The watcher identifies the bundled skill in `--print-config` and checks that PR data
-and repository policy refer to the same repository. From the skills repository run
+entry point. The watcher identifies the bundled skill in `--print-config`, binds PR data to its base
+repository, and supports explicit per-commit reviewers during observation and landing. From the skills repository run
 `python -B -m unittest discover -s skills/ship/tests -p "test_*.py"` for offline regression tests.

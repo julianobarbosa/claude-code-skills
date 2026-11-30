@@ -74,6 +74,7 @@ DEFAULTS = {
     "checkPolicy": "all",
     "strictChangesRequested": False,
     "requiredReviewers": [],
+    "currentHeadReviewers": [],
     "requireApproval": False,
     "targets": [],
     "cursorPath": "auto",
@@ -188,6 +189,7 @@ class Settings:
     verbose: bool
     output_path: Path | None = None
     require_approval: bool = False
+    current_head_reviewers: tuple[str, ...] = ()
 
 
 class Runner:
@@ -421,6 +423,14 @@ def configured_path(
     return (path if path.is_absolute() else base / path).resolve()
 
 
+def reviewer_logins(value: object, key: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise WatchError(f"{key} must be an array of strings")
+    if key == "currentHeadReviewers" and any(not normalize_login(item) for item in value):
+        raise WatchError(f"{key} requires a nonempty reviewer login")
+    return tuple(dict.fromkeys(normalize_login(item) for item in value if item))
+
+
 def build_settings(args: argparse.Namespace, cwd: Path) -> Settings:
     config_path: Path | None = None
     config: dict[str, object] = {}
@@ -451,6 +461,8 @@ def build_settings(args: argparse.Namespace, cwd: Path) -> Settings:
         "checkPolicy": args.check_policy,
         "strictChangesRequested": args.strict_changes_requested,
         "requireApproval": args.require_approval,
+        "requiredReviewers": args.reviewer,
+        "currentHeadReviewers": args.current_head_reviewer,
         "cursorPath": args.cursor,
         "observationsPath": args.observations_file,
     }
@@ -482,13 +494,6 @@ def build_settings(args: argparse.Namespace, cwd: Path) -> Settings:
         targets = tuple(parse_target(value, cwd) for value in args.target)
     else:
         targets = config_targets(values.get("targets"), config_base)
-
-    reviewers_value = args.reviewer if args.reviewer is not None else values["requiredReviewers"]
-    if not isinstance(reviewers_value, list) or not all(
-        isinstance(value, str) for value in reviewers_value
-    ):
-        raise WatchError("requiredReviewers must be an array of strings")
-    reviewers = tuple(dict.fromkeys(normalize_login(value) for value in reviewers_value if value))
 
     strict_changes_requested = values["strictChangesRequested"]
     if not isinstance(strict_changes_requested, bool):
@@ -546,7 +551,8 @@ def build_settings(args: argparse.Namespace, cwd: Path) -> Settings:
         policy_source=policy_source,
         config_path=config_path,
         strict_changes_requested=strict_changes_requested,
-        required_reviewers=reviewers,
+        required_reviewers=reviewer_logins(values["requiredReviewers"], "requiredReviewers"),
+        current_head_reviewers=reviewer_logins(values["currentHeadReviewers"], "currentHeadReviewers"),
         require_approval=values["requireApproval"],
         targets=targets,
         cursor_path=cursor_path,
@@ -1053,11 +1059,17 @@ def classify_target(
     unresolved = [thread for thread in threads if not bool(thread.get("isResolved"))]
     head_raw = pr.get("headRefOid")
     head_sha = head_raw.strip() if isinstance(head_raw, str) else ""
-    reviews = latest_reviews(pr)
-    completed = {normalize_login(review.get("author", {}).get("login", ""))
-                 for review in pr.get("reviews", [])
+    submitted = [review for review in pr.get("reviews", [])
                  if isinstance(review.get("author"), dict)
-                 and review.get("state") in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"}}
+                 and isinstance(review["author"].get("login"), str)
+                 and review.get("state") in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"}]
+    completed = {normalize_login(review["author"]["login"]) for review in submitted}
+    # Reactions are attached to a PR/comment, not a commit. Only a submitted
+    # review carrying this head's oid proves a per-push review took place.
+    reviewed_head = {normalize_login(review["author"]["login"]) for review in submitted
+                     if head_sha and isinstance(review.get("commit"), dict)
+                     and review["commit"].get("oid") == head_sha}
+    missing_current = [login for login in raw.get("currentHeadReviewers", ()) if login not in reviewed_head]
     reactions = list(pr.get("reactions", []))
     for comment in pr.get("comments", []):
         if str(comment.get("body", "")).strip().startswith("@codex review"):
@@ -1113,21 +1125,17 @@ def classify_target(
         )
         review_running = review_running or last_eye > last_complete
     if "coderabbitai" in {normalize_login(r) for r in required_reviewers}:
-        current_review = any(
-            normalize_login(r.get("author", {}).get("login", "")) == "coderabbitai"
-            and r.get("state") in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"}
-            and (r.get("commit") or {}).get("oid") == head_sha
-            for r in pr.get("reviews", []) if isinstance(r.get("author"), dict)
-        )
         current_check = any(
             "coderabbit" in str(c.get("name", c.get("context", ""))).lower()
             and (c.get("conclusion") in {"SUCCESS", "NEUTRAL", "SKIPPED"}
                  or c.get("state") == "SUCCESS")
             for c in pr.get("statusCheckRollup", [])
         )
-        review_running = review_running or not (current_review or current_check)
+        review_running = review_running or not ("coderabbitai" in reviewed_head or current_check)
     actions: list[dict[str, object]] = []
     pending: list[dict[str, object]] = []
+    if missing_current:
+        pending.append({"type": "current_head_reviewers", "reviewers": missing_current, "headSha": head_sha})
     if ("reviewDecision" not in pr or not isinstance(pr["reviewDecision"], (str, type(None)))
         or review_decision not in {
         "", "APPROVED", "REVIEW_REQUIRED", "CHANGES_REQUESTED",
@@ -1179,7 +1187,7 @@ def classify_target(
             normalize_login(r) for r in required_reviewers
         } or "coderabbitai" in completed
         if coderabbit_available and not (
-            unresolved or feedback or missing_reviewers or review_running or failed_checks or pending_checks
+            unresolved or feedback or missing_reviewers or missing_current or review_running or failed_checks or pending_checks
         ):
             if not last_request or last_request < last_review:
                 actions.append({"type": "approval_needed", "suggestedCommand": "@coderabbitai approve",
@@ -1353,6 +1361,7 @@ def classify_target(
             "unresolvedThreadCount": len(unresolved),
             "requiredReviewers": list(required_reviewers),
             "missingRequiredReviewers": missing_reviewers,
+            "missingCurrentHeadReviewers": missing_current,
             "completedReviewers": sorted(completed),
             "approved": approved,
             "approvalRequired": approval_required,
@@ -1381,6 +1390,7 @@ def snapshot(
     targets = [
         classify_target(
             {**target, "handledFeedback": handled, "checkPolicy": settings.check_policy,
+             "currentHeadReviewers": settings.current_head_reviewers,
              "requireApproval": settings.require_approval},
             settings.required_reviewers,
             settings.strict_changes_requested,
@@ -1409,6 +1419,7 @@ def snapshot(
             "checkPolicy": settings.check_policy,
             "strictChangesRequested": settings.strict_changes_requested,
             "requiredReviewers": list(settings.required_reviewers),
+            "currentHeadReviewers": list(settings.current_head_reviewers),
             "requireApproval": settings.require_approval,
         },
         "targets": targets,
@@ -1720,6 +1731,7 @@ def argument_parser() -> argparse.ArgumentParser:
         help="always treat CHANGES_REQUESTED as actionable",
     )
     parser.add_argument("--reviewer", action="append", help="required review participant (completion, not an approval vote); repeatable")
+    parser.add_argument("--current-head-reviewer", action="append", help="require a submitted review from this login on the exact current commit; repeatable")
     parser.add_argument("--require-approval", action="store_true", default=None,
                         help="require an approving review even when GitHub has no approval rule")
     parser.add_argument("--cursor", help="durable observation cursor path")
@@ -1784,6 +1796,7 @@ def resolved_config(settings: Settings) -> dict[str, object]:
         ),
         "strictChangesRequested": settings.strict_changes_requested,
         "requiredReviewers": list(settings.required_reviewers),
+        "currentHeadReviewers": list(settings.current_head_reviewers),
         "requireApproval": settings.require_approval,
         "cursorPath": str(settings.cursor_path) if settings.cursor_path is not None else None,
         "observationsPath": (
