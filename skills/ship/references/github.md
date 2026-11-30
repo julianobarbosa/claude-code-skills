@@ -56,17 +56,14 @@ them lowercase and hyphenated; lean on `do-not-merge` / `work-in-progress` for s
 labels for triage, not for data already carried by the linked issue or the target branch. The full
 category table lives in `references/azure-devops.md` → **Recommended tags** and is platform-agnostic.
 
-## Auto-merge
+## Protected merge
 
-```bash
-gh pr merge --auto --squash --delete-branch
-```
-
-Queues the merge to happen once required checks pass, then deletes the branch. Honors branch protection — it won't bypass required reviews or status checks.
+For a request to complete the PR, use the [completion workflow](../Workflows/CompletePullRequest.md).
+Its lander checks the current head and the repository's merge method or queue before requesting a
+merge. Keep observing until GitHub returns the actual merge commit; branch cleanup is a later step.
 
 ## Gotchas
 
 - **Octokit `pulls.create` needs the branch pushed first** (the `head` ref must exist on the remote). `ship`'s flow pushes (step 3) before opening the PR (step 4); don't reorder.
 - **`head` must match the pushed branch name**, not a worktree directory name.
 - **No AI attribution** in title or body (see SKILL.md). With no `--body`/`--body-file` the PR body is empty — there's no commit auto-fill, so write a real description.
-- **`auto-merge` is still a `gh` command** (`gh pr merge --auto …`) — the Octokit path only opens the PR; cleanup/merge stays as documented above.

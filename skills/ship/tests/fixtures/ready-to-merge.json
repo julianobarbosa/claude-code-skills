@@ -1,0 +1,69 @@
+{
+  "targets": [
+    {
+      "path": "/fixture/current",
+      "kind": "current",
+      "repository": "example/current",
+      "repositoryPolicy": {
+        "mergeCommitAllowed": true,
+        "rebaseMergeAllowed": true,
+        "squashMergeAllowed": true
+      },
+      "isMergeQueueEnabled": false,
+      "pr": {
+        "number": 404,
+        "url": "https://github.com/example/current/pull/404",
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature/ready",
+        "headRefOid": "head-ready",
+        "baseRefName": "main",
+        "baseRefOid": "base-four",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": "APPROVED",
+        "autoMergeRequest": null,
+        "mergedAt": null,
+        "reviews": [
+          {
+            "id": "CR-ready",
+            "author": {
+              "login": "coderabbitai"
+            },
+            "state": "APPROVED",
+            "body": "",
+            "commit": {
+              "oid": "head-ready"
+            },
+            "submittedAt": "2026-09-15T00:00:00Z"
+          },
+          {
+            "id": "CX-ready",
+            "author": {
+              "login": "chatgpt-codex-connector"
+            },
+            "state": "COMMENTED",
+            "body": "",
+            "commit": {
+              "oid": "head-ready"
+            },
+            "submittedAt": "2026-09-15T00:00:00Z"
+          }
+        ]
+      },
+      "checks": [
+        {
+          "name": "compile",
+          "state": "SUCCESS",
+          "bucket": "pass"
+        },
+        {
+          "name": "tests",
+          "state": "SUCCESS",
+          "bucket": "pass"
+        }
+      ],
+      "reviewThreads": []
+    }
+  ]
+}
