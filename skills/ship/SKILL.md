@@ -1,19 +1,14 @@
 ---
 name: ship
+version: 1.0.0
 description: >-
-  End-to-end branch delivery: commit (no AI attribution) → push → open a pull request → ensure a
-  Board work item exists (create one per task, assigned to the configured user, if none) and link
-  it → after merge, clean up branch and worktree. Auto-detects the platform from the remote —
-  Azure Repos + Boards (azure-devops-node-api SDK; auth via `az account get-access-token` Bearer) or GitHub
-  (Octokit; `gh` for auth). Scripts are TypeScript, run via `bun`. Use whenever
-  asked to "ship", "ship it", "ship this branch", "open a PR", "push and open a PR", "raise a PR",
-  "deliver this", "send this for review", or "create a PR and link the work item" — and when a
-  direct push to main is blocked and the change needs to go through a PR instead. Also covers
-  snapshotting the current state as an annotated git tag — use whenever asked to "save the current
-  state", "tag this", "snapshot the state", "create a checkpoint", "tag a release point", or "mark
-  where we are" (a git-tag checkpoint, distinct from PR labels/tags). Also opens a just-created (or
-  any) PR in a chosen browser account profile — use whenever asked to "open the PR in my browser",
-  "open it in Edge/Chrome", or "open the PR as <account>".
+  Ship a branch on GitHub or Azure Repos: commit, push, open a pull request and link or create
+  Azure Boards work items. Use for "ship it", "open a PR", "send this for review", or a blocked
+  direct push to main. For "take this PR to completion", "merge this PR" or "ship and merge",
+  repair CI, triage review feedback, resolve conflicts and verify the protected merge. Honor
+  local-only and stop-at-ready requests. Also use to manage PR tags/labels, open a PR in a chosen
+  Edge/Chrome account, or save the current state as an annotated git checkpoint. Versioned release
+  tags and packages belong to ship-tag.
 allowed-tools:
   - Bash
   - Read
@@ -28,8 +23,13 @@ DevOps auth when needed), open a pull request, link it to its work item, and —
 tear down the branch and worktree. It auto-detects whether you're on **Azure Repos** or **GitHub**
 and follows the matching path, so the same command works at your organization and in a github.com repo.
 
-It is deliberately narrow. It does *not* merge locally, run pipelines, or manage backlogs — it
-hands a reviewable PR to the platform and cleans up after the merge.
+## Workflow routing
+
+| Request | Where to start | Where to stop |
+|---|---|---|
+| `ship`, `open a PR`, `send for review` | The delivery flow below | Report the PR URL. Leave merging to the reviewers. |
+| `ship and merge`, `take PR 123 to completion` | [Complete a pull request](Workflows/CompletePullRequest.md); reuse an existing PR, or open one with step 4 | Platform-confirmed merge and commit SHA, or the specific blocker |
+| Prepare commits locally, resolve PR conflicts, triage a review round, or stop at ready | The requested part of [PR completion](Workflows/CompletePullRequest.md) | The named stopping point; a narrower request does not authorize landing |
 
 ## When to use this vs. neighbors
 
@@ -37,6 +37,8 @@ hands a reviewable PR to the platform and cleans up after the merge.
 - **`commit`** — just stage + commit + push the current branch, no PR.
 - **`merge`** — merge a branch into `main` *locally* (fast-forward) and clean up. Use this when there's
   no PR gate; use `ship` when changes must go through review/policy.
+- **`ship-tag`** — versioned releases and packages. An ADO PR tag is a label (`ship-tag.ts`, step 4b);
+  a requested release tag belongs on the verified merge commit, via `ship-tag`.
 - **`azure-devops`** — the deep REST/MCP toolbox (WIQL, batch updates, pipelines, comment threads).
   `ship` calls only the thin slice it needs; reach for `azure-devops` for anything richer.
 
@@ -72,17 +74,17 @@ bun scripts/ship-preflight.ts     # anything to deliver? + working-tree scope au
 Stage only files for this task and commit. **Never add AI attribution** — no
 `Generated with Claude`, no `Co-Authored-By: Claude`. Commits are authored by the human; tooling
 provenance does not belong in git history (this repo's `commit-msg` hook strips trailers as a
-backstop, but don't rely on it — don't write them in the first place). If pre-commit hooks fail on
-*unrelated* issues, `--no-verify` is acceptable; if they flag *your* change, fix it.
+backstop, but don't rely on it — don't write them in the first place). Run required hooks, including
+the staged secret scan, and sign off when the repository requires DCO. Fix task-caused failures;
+report an unavailable hook or unrelated failure with its actual error.
 
 ### 2. Branch posture
 - **On a feature branch** → good, continue.
-- **On `main`/`master`** → you can't open a PR from main into itself. Create a branch and move the
-  commit onto it before pushing:
+- **On `main`/`master`** → create a feature branch at the current commit before pushing:
   ```bash
-  git branch feature/<slug> && git reset --hard @{u} && git checkout feature/<slug>
+  git switch -c feature/<slug>
   ```
-  (Only do this when the commits aren't yet pushed to main. If unsure, stop and ask.)
+  This keeps unpublished commits and working-tree changes; it does not reset the local base branch.
 - A **blocked direct push to main** (branch policy) is the signal to take the PR path — not to
   force-push or bypass the policy.
 
@@ -243,6 +245,9 @@ rather than guessing wrong. This step is independent of the merge/cleanup below 
 review it doesn't advance or block anything.
 
 ### 5. After merge — cleanup
+For an explicit completion request, first follow [Complete a pull request](Workflows/CompletePullRequest.md).
+Enabling auto-merge or entering a merge queue leaves the PR open.
+
 Hand off to the **`session-close`** skill. It proves the merge, then removes the worktree, the local
 branch and the remote branch, and refuses unmerged work. Ship keeps no second cleanup path, because
 two would drift. Don't prove a merge with `git branch -r --merged`: it shows nothing after a squash
@@ -283,8 +288,11 @@ does. The script prints `tag=`, `commit=`, `branch=`, `pushed=`.
 | `bun scripts/ship-tag.ts <pr-id> [--add\|--remove "t1,t2"] [--list]` | Add / remove / list PR tags (Azure) or labels (GitHub) on an existing PR |
 | `bun scripts/ship-open.ts <url> [--profile <email>] [--dry-run]` | Open a PR/URL in a chosen browser **account profile** (email→profile via the browser's `Local State`); WSL→Edge/Chrome, macOS→Chrome/Edge; also `--list-profiles`, `--set-default` |
 | `bun scripts/ship-snapshot.ts [-m "para"]… [--daily] [--name <tag>] [--push]` | Save current state as an annotated **git tag** (date-named, self-describing subject); optional push (Azure: `az` OAuth Bearer first) |
+| `python3 scripts/pr_watch.py --target .=<pr-number> --mode until-actionable` | Observe GitHub checks, reviews and merge state. Use `--mode once` for inspection. |
+| `python3 scripts/pr_land.py --repo . --pr <number> --head <sha> --mode …` | Recheck the observed head and request an authorized, protected GitHub landing. `--dry-run` prints the plan. |
 
-Scripts are TypeScript run via `bun`; shared helpers live in `scripts/ship-lib.ts`. Run `bun install`
+GitHub completion needs Python 3.10+ and an authenticated `gh`. The delivery scripts use Bun and
+share `scripts/ship-lib.ts`. Run `bun install`
 in the skill dir once (installs `azure-devops-node-api` + `@octokit/rest`). Git/push stays a
 subprocess call (it's a git operation); only the ADO/GitHub REST surfaces use the SDKs. Platform
 detail lives in `references/azure-devops.md` and `references/github.md` — read the one matching the

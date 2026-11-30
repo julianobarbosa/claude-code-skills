@@ -1,5 +1,10 @@
 # Tag and publish
 
+For an active release PR, preparation or a request to tag a **merged** PR does not authorize a merge.
+If the request includes merging, use [ship's completion workflow](../../ship/Workflows/CompletePullRequest.md)
+and return here with the PR ID and actual merge SHA. On Azure pass `--pr` to `ReleasePublish.ts` so it
+rechecks the status and SHA itself; do not substitute `--commit` to skip a pending PR.
+
 ## Done looks like
 
 - The PR API shows the release PR with `status=completed`. Its `lastMergeCommit` is the release commit.
@@ -58,7 +63,10 @@ Then download into an empty directory, compare `sha256sum`, and remove the workt
 
 ## GitHub instead of Azure DevOps
 
-Not tooled here, same contract: `gh release create v1.4.0 dist/<package>-1.4.0.tar.gz --verify-tag --title v1.4.0 --notes "$(bun .../Changelog.ts notes 1.4.0)"`, then `gh release download v1.4.0` into an empty directory and compare sha256.
+`ReleasePublish.ts` targets Azure Artifacts. For GitHub, read `gh pr view <pr> --json state,mergeCommit`
+and require `MERGED` with a nonempty `mergeCommit.oid`. Build from that commit and verify the remote
+release tag peels to it before using `gh release create v1.4.0 dist/<package>-1.4.0.tar.gz --verify-tag --title v1.4.0 --notes "$(bun .../Changelog.ts notes 1.4.0)"`.
+Download the release into an empty directory and compare sha256.
 
 ## When a published version is wrong
 

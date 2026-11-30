@@ -77,18 +77,14 @@ Some workflows restrict which transitions are legal from a given state; an illeg
 
 ## PR completion options
 
-`ship` opens the PR; merging is usually a human/policy gate. When you do want to drive completion:
+`ship` opens the PR by default. When also asked to merge, use the
+[Azure Repos completion workflow](../Workflows/CompletePullRequest.md#azure-repos).
+It preserves the selected work-item transition and verifies the completed PR before cleanup.
 
 ```bash
-# Set auto-complete so the PR merges once policies pass (squash, delete source branch):
-az repos pr update --id <pr_id> --auto-complete true --squash true --delete-source-branch true \
-  --organization <org_url>
-
 # Add reviewers:
 az repos pr reviewer add --id <pr_id> --reviewers <upn-or-id> --organization <org_url>
 ```
-
-Merge strategies: `--squash`, `--merge` (no-FF, default), `--rebase`, `--rebase-merge`.
 
 ## Tags (PR labels)
 

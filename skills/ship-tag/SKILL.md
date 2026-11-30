@@ -1,6 +1,6 @@
 ---
 name: ship-tag
-version: 1.0.0
+version: 1.0.1
 description: "Cut, tag and publish versioned releases and build CHANGELOG.md in Keep a Changelog 1.1.0 format: release/vX.Y.Z branch, PR retarget, version bump, annotated tag on the reviewed merge commit, reproducible tar.gz published as an Azure Artifacts Universal Package, read back and checksum-verified. USE WHEN release, cut a release, version tag, tag vX.Y.Z, release branch, publish package, tar.gz, universal package, changelog, CHANGELOG.md, keep a changelog, release notes, yanked. NOT FOR PR labels or opening PRs (use ship)."
 ---
 
@@ -17,6 +17,7 @@ description: "Cut, tag and publish versioned releases and build CHANGELOG.md in 
 | "add a changelog entry", "create CHANGELOG.md", "release notes", "backfill the changelog", "lint the changelog" | `Workflows/Changelog.md` |
 | "cut a release", "release branch", "don't merge into main, target a release branch", "bump the version" | `Workflows/CutRelease.md` |
 | "PR merged, tag it", "tag and publish", "publish the tar.gz", "universal package" | `Workflows/TagAndPublish.md` |
+| "merge the release PR, tag and publish" | [ship: Complete a pull request](../ship/Workflows/CompletePullRequest.md), then `Workflows/TagAndPublish.md` with the same PR |
 | "release locally", "no remote", "tag a release without a PR", "cut 1.4.0 on this branch" | `Workflows/LocalRelease.md` |
 
 ## What a finished release looks like
