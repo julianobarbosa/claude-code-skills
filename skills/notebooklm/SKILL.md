@@ -35,7 +35,7 @@ notebooklm login
 # Session saved to ~/.notebooklm/storage_state.json
 ```
 
-On a normal host with working TLS, verify auth without overriding trust settings:
+Without TLS inspection, verify auth using your existing trust settings:
 
 ```bash
 notebooklm auth check --test
@@ -50,8 +50,8 @@ system's actual CA-bundle path for `<system-ca-bundle>` and apply both values to
 network command, including `create`, `source add`, research, chat, and generation:
 
 ```bash
-SSL_CERT_FILE=<system-ca-bundle> \
-REQUESTS_CA_BUNDLE=<system-ca-bundle> \
+SSL_CERT_FILE="<system-ca-bundle>" \
+REQUESTS_CA_BUNDLE="<system-ca-bundle>" \
 notebooklm auth check --test
 ```
 
@@ -69,7 +69,7 @@ For headless/CI environments, copy `storage_state.json` from a local machine or 
 | `NOTEBOOKLM_LOG_LEVEL` | `DEBUG`/`INFO`/`WARNING`/`ERROR` | `WARNING` |
 | `NOTEBOOKLM_DEBUG_RPC` | Enable RPC debug (`1`) | `false` |
 | `SSL_CERT_FILE` | Python/OpenSSL CA bundle; on TLS-inspection hosts, set to the OS trust bundle that contains the inspection CA | Unset |
-| `REQUESTS_CA_BUNDLE` | Requests CA bundle; on TLS-inspection hosts, set it to the same bundle as `SSL_CERT_FILE` | Unset |
+| `REQUESTS_CA_BUNDLE` | Requests CA bundle; on TLS-inspection hosts, set it to the same bundle as `SSL_CERT_FILE` | certifi bundle |
 
 ## Core Workflow
 
@@ -297,7 +297,7 @@ notebooklm download report ./review.md
 | Issue | Fix |
 |-------|-----|
 | Auth expired | Run `notebooklm login` again |
-| `CERTIFICATE_VERIFY_FAILED`, `self-signed certificate`, or `Missing Authority Key Identifier` | On a TLS-inspection host, ensure the inspection CA is installed in the OS/browser trust store; for CLI clients, rerun with both CA variables set to the OS bundle path. Refreshing cookies does not repair a malformed trust chain |
+| `CERTIFICATE_VERIFY_FAILED`, `self-signed certificate`, or `Missing Authority Key Identifier` | With TLS inspection, trust the inspection CA in the OS/browser and prefix CLI calls with `SSL_CERT_FILE="<system-ca-bundle>" REQUESTS_CA_BUNDLE="<system-ca-bundle>"`, substituting your OS's CA bundle path. Refreshing cookies does not repair a malformed trust chain. |
 | `playwright` not found | `pip install "notebooklm-py[browser]"` then `playwright install chromium` |
 | Generation stuck | Use `notebooklm source wait <id>` for pending sources, check `--retry` flag |
 | Partial ID not matching | Use more characters of the notebook ID |
