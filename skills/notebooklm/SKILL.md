@@ -35,7 +35,28 @@ notebooklm login
 # Session saved to ~/.notebooklm/storage_state.json
 ```
 
-Check auth status: `notebooklm auth check --test`
+Without TLS inspection, verify auth using your existing trust settings:
+
+```bash
+notebooklm auth check --test
+```
+
+On a host behind TLS inspection, first install the inspection CA in the operating-system trust store
+and, if Chromium still rejects the inspected connection, in Chromium's trust store. The browser login
+flow does not use Python/Requests CA variables, so those variables cannot repair browser trust.
+
+For CLI clients that honor Python/OpenSSL and Requests trust variables, substitute the operating
+system's actual CA-bundle path for `<system-ca-bundle>` and apply both values to every NotebookLM
+network command, including `create`, `source add`, research, chat, and generation:
+
+```bash
+SSL_CERT_FILE="<system-ca-bundle>" \
+REQUESTS_CA_BUNDLE="<system-ca-bundle>" \
+notebooklm auth check --test
+```
+
+For a multi-command workflow, export both variables in the shell that runs it instead. Do not disable
+certificate verification or assemble throwaway CA bundles.
 
 For headless/CI environments, copy `storage_state.json` from a local machine or set `NOTEBOOKLM_AUTH_JSON` env var.
 
@@ -47,6 +68,8 @@ For headless/CI environments, copy `storage_state.json` from a local machine or 
 | `NOTEBOOKLM_AUTH_JSON` | Inline auth JSON (CI/CD) | — |
 | `NOTEBOOKLM_LOG_LEVEL` | `DEBUG`/`INFO`/`WARNING`/`ERROR` | `WARNING` |
 | `NOTEBOOKLM_DEBUG_RPC` | Enable RPC debug (`1`) | `false` |
+| `SSL_CERT_FILE` | Python/OpenSSL CA bundle; on TLS-inspection hosts, set to the OS trust bundle that contains the inspection CA | Unset |
+| `REQUESTS_CA_BUNDLE` | Requests CA bundle; on TLS-inspection hosts, set it to the same bundle as `SSL_CERT_FILE` | certifi bundle |
 
 ## Core Workflow
 
@@ -274,6 +297,7 @@ notebooklm download report ./review.md
 | Issue | Fix |
 |-------|-----|
 | Auth expired | Run `notebooklm login` again |
+| `CERTIFICATE_VERIFY_FAILED`, `self-signed certificate`, or `Missing Authority Key Identifier` | With TLS inspection, trust the inspection CA in the OS/browser and prefix CLI calls with `SSL_CERT_FILE="<system-ca-bundle>" REQUESTS_CA_BUNDLE="<system-ca-bundle>"`, substituting your OS's CA bundle path. Refreshing cookies does not repair a malformed trust chain. |
 | `playwright` not found | `pip install "notebooklm-py[browser]"` then `playwright install chromium` |
 | Generation stuck | Use `notebooklm source wait <id>` for pending sources, check `--retry` flag |
 | Partial ID not matching | Use more characters of the notebook ID |
