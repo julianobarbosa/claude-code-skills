@@ -1,0 +1,180 @@
+# Mirror this Azure Repos repository to GitHub (__GITHUB_REPO__).
+#
+# Azure DevOps stays the source of truth; GitHub is a read-only mirror (enforced via
+# GitHub org permissions or a repository ruleset restricting pushes to the sync actor).
+# Runs on every batched push to the protected default branch ('__DEFAULT_BRANCH__'), plus
+# a nightly safety net, and atomically force-pushes refs/heads/* + refs/tags/* with
+# --prune so all branches (even those without this YAML), tags, deletions, and rebases
+# propagate. refs/pull/* (ADO PR merge refs) are excluded: GitHub rejects that namespace.
+#
+# Security & concurrency prerequisites (Azure DevOps project that owns this repo):
+#   1. Variable group '__VARIABLE_GROUP__' (NOT project-wide authorized) with secret
+#      variable __TOKEN_VARIABLE__: a fine-grained GitHub PAT for __GITHUB_REPO__ with
+#      Contents: Read and write (plus Workflows: Read and write if mirroring
+#      .github/workflows/* files, and Administration: Read and write if automatic
+#      default_branch updates on rename are desired), SSO-authorized for the org.
+#   2. Authorize ONLY this pipeline to use '__VARIABLE_GROUP__', and add a Branch
+#      control check on '__VARIABLE_GROUP__' restricting access to refs/heads/__DEFAULT_BRANCH__
+#      plus an Exclusive lock check so concurrent runs serialize.
+#      (If you need instant push triggers on non-default branches, host this YAML in a
+#      separate protected ops repo using a repository resource trigger.)
+#   3. Hosted pool: github.com egress is not guaranteed from in-VNet self-hosted
+#      agents, so this runs on Microsoft-hosted ubuntu-latest.
+#
+# Register with:
+#   az pipelines create --name mirror-github --yml-path /.azure-pipeline-mirror-github.yaml \
+#     --repository <ado-repo> --repository-type tfsgit --branch '__DEFAULT_BRANCH__' --skip-first-run
+
+trigger:
+  batch: true
+  branches:
+    include:
+      - '__DEFAULT_BRANCH__'
+pr: none
+
+schedules:
+  - cron: '0 3 * * *' # 03:00 UTC nightly safety net
+    displayName: Nightly full re-sync
+    branches:
+      include:
+        - '__DEFAULT_BRANCH__'
+    always: true
+
+variables:
+  - group: __VARIABLE_GROUP__
+  - name: GITHUB_REPO
+    value: __GITHUB_REPO__
+  - name: GITHUB_HOST
+    value: __GITHUB_HOST__
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+jobs:
+  - job: Mirror
+    uses:
+      repositories:
+        - self
+    steps:
+      - checkout: none
+
+      - bash: |
+          set -euo pipefail
+
+          urlencode() {
+            local LC_ALL=C str="$1" out="" i c
+            for ((i = 0; i < ${#str}; i++)); do
+              c="${str:i:1}"
+              case "$c" in
+                [a-zA-Z0-9.~_-]) out+="$c" ;;
+                *) printf -v hex '%%%02X' "'$c"; out+="$hex" ;;
+              esac
+            done
+            printf '%s' "$out"
+          }
+
+          ENC_PROJECT="$(urlencode "$(System.TeamProject)")"
+          ENC_REPO="$(urlencode "$(Build.Repository.Name)")"
+          SRC="$(System.CollectionUri)${ENC_PROJECT}/_git/${ENC_REPO}"
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          # Fetch all branches and tags (including unreachable tags) while skipping refs/pull/*
+          # and keeping SYSTEM_ACCESSTOKEN out of process arguments.
+          git init --bare --quiet "$WORK/src.git"
+          cd "$WORK/src.git"
+          git remote add origin "$SRC"
+
+          GIT_CONFIG_COUNT=2 \
+          GIT_CONFIG_KEY_0=credential.helper \
+          GIT_CONFIG_VALUE_0= \
+          GIT_CONFIG_KEY_1=http.extraHeader \
+          GIT_CONFIG_VALUE_1="Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
+            git fetch --quiet --force --prune origin \
+              '+refs/heads/*:refs/heads/*' \
+              '+refs/tags/*:refs/tags/*'
+
+          HEAD_SYM="$(
+            GIT_CONFIG_COUNT=2 \
+            GIT_CONFIG_KEY_0=credential.helper \
+            GIT_CONFIG_VALUE_0= \
+            GIT_CONFIG_KEY_1=http.extraHeader \
+            GIT_CONFIG_VALUE_1="Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
+              git ls-remote --symref origin HEAD | awk '$1 == "ref:" && $3 == "HEAD" {print $2; exit}'
+          )"
+          if [ -n "$HEAD_SYM" ]; then
+            git symbolic-ref HEAD "$HEAD_SYM"
+          fi
+
+          git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags | sort > "$WORK/want"
+
+          # Token travels via a credential helper / curl stdin config, never in argv or URLs.
+          git config credential.helper '!f() { echo "username=x-access-token"; echo "password=${GITHUB_MIRROR_TOKEN}"; }; f'
+          DST="https://${GITHUB_HOST}/${GITHUB_REPO}.git"
+
+          if [ "${GITHUB_HOST}" = "github.com" ]; then
+            API_BASE="https://api.github.com"
+          else
+            API_BASE="https://${GITHUB_HOST}/api/v3"
+          fi
+
+          gh_api() {
+            local method="$1" path="$2" body="${3:-}"
+            if [ -n "$body" ]; then
+              printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$GITHUB_MIRROR_TOKEN" \
+                | curl -sS --fail-with-body -K - -X "$method" -d "$body" "${API_BASE}/${path}"
+            else
+              printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$GITHUB_MIRROR_TOKEN" \
+                | curl -sS --fail-with-body -K - -X "$method" "${API_BASE}/${path}"
+            fi
+          }
+
+          SRC_DEF_BRANCH="${HEAD_SYM#refs/heads/}"
+          if [ -s "$WORK/want" ]; then
+            GH_DEF_BRANCH="$(gh_api GET "repos/${GITHUB_REPO}" | jq -r '.default_branch // empty')"
+            if [ -n "$HEAD_SYM" ] && awk -v r="$HEAD_SYM" '$2 == r {f=1; exit} END {exit !f}' "$WORK/want" && [ "$GH_DEF_BRANCH" != "$SRC_DEF_BRANCH" ]; then
+              body="$(jq -cn --arg name "$SRC_DEF_BRANCH" '{default_branch: $name}')"
+              old_still_present=false
+              if [ -n "$GH_DEF_BRANCH" ] && awk -v r="refs/heads/$GH_DEF_BRANCH" '$2 == r {f=1; exit} END {exit !f}' "$WORK/want"; then
+                old_still_present=true
+              fi
+
+              if [ "$old_still_present" = false ] && awk -v p="refs/heads/${GH_DEF_BRANCH}/" -v o="refs/heads/${GH_DEF_BRANCH}" 'index($2, p) == 1 || index(o, $2 "/") == 1 {f=1; exit} END {exit !f}' "$WORK/want"; then
+                echo "##vso[task.logissue type=error]Default-branch rename '${GH_DEF_BRANCH}' -> '${SRC_DEF_BRANCH}' introduces a Git path conflict; update default_branch on GitHub or run Mirror.ts once."
+                exit 1
+              fi
+
+              git push --atomic --force "$DST" \
+                '+refs/heads/*:refs/heads/*' \
+                '+refs/tags/*:refs/tags/*'
+
+              if ! gh_api PATCH "repos/${GITHUB_REPO}" "$body" >/dev/null; then
+                if [ "$old_still_present" = true ]; then
+                  echo "##vso[task.logissue type=warning]Could not auto-update GitHub default_branch to '${SRC_DEF_BRANCH}' (PAT lacks Administration: write); continuing because '${GH_DEF_BRANCH}' still exists."
+                else
+                  echo "##vso[task.logissue type=error]Failed to update GitHub default_branch to '${SRC_DEF_BRANCH}' before pruning '${GH_DEF_BRANCH}'. Update default_branch on GitHub or grant PAT Administration: write."
+                  exit 1
+                fi
+              fi
+            fi
+
+            git push --atomic --force --prune "$DST" \
+              '+refs/heads/*:refs/heads/*' \
+              '+refs/tags/*:refs/tags/*'
+          else
+            # Empty source repo: prune GitHub only if it currently holds refs.
+            if git ls-remote "$DST" 'refs/heads/*' 'refs/tags/*' | grep -q .; then
+              git push --atomic --force --prune "$DST" \
+                '+refs/heads/*:refs/heads/*' \
+                '+refs/tags/*:refs/tags/*'
+            fi
+          fi
+
+          # Verify: every branch and tag SHA matches on both sides (awk handles empty repos without failing pipefail).
+          git ls-remote "$DST" 'refs/heads/*' 'refs/tags/*' | awk '!/\^\{\}$/ {print $1, $2}' | sort > "$WORK/got"
+          echo "refs: source=$(wc -l < "$WORK/want") github=$(wc -l < "$WORK/got")"
+          diff "$WORK/want" "$WORK/got" || { echo "##vso[task.logissue type=error]ref mismatch after push"; exit 1; }
+        displayName: Mirror branches and tags to GitHub
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          GITHUB_MIRROR_TOKEN: $(__TOKEN_VARIABLE__)
