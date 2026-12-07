@@ -10,7 +10,19 @@
  * Every external command runs through an argv array with a bounded timeout, and no
  * token is ever placed on a command line, in a URL, or in output.
  */
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -34,6 +46,7 @@ const TEMPLATE = join(dirname(import.meta.path), "MirrorPipeline.yaml");
 const ADO_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798";
 const GH_CRED = "!gh auth git-credential";
 const DEFAULT_TIMEOUT_MS = 120_000;
+const INCOMPLETE_LOCK_GRACE_MS = 5_000;
 
 function usage(code = 0): never {
   console.log(readFileSync(join(dirname(import.meta.path), "Mirror.help.md"), "utf8"));
@@ -126,6 +139,32 @@ export function resolveSource(explicit: string | undefined, useBearer: boolean, 
   throw new CliError(2, `✗ source is not an Azure Repos URL: '${url}' — pass --source <url>`);
 }
 
+export function normalizeSourceForCompare(raw: string): string {
+  if (raw.startsWith("https://")) {
+    try {
+      const u = new URL(raw);
+      u.username = "";
+      u.password = "";
+      return u.toString().replace(/\.git$/i, "").replace(/\/+$/, "").toLowerCase();
+    } catch {
+      return raw.trim();
+    }
+  }
+  return raw.trim().replace(/\.git$/i, "");
+}
+
+export function assertCheckoutMatchesSource(checkoutDir: string, resolvedSrc: string, originUrl: string | null) {
+  if (!originUrl) {
+    throw new CliError(2, `✗ --write-pipeline target '${checkoutDir}' is not a git checkout with an 'origin' remote`);
+  }
+  if (normalizeSourceForCompare(originUrl) !== normalizeSourceForCompare(resolvedSrc)) {
+    throw new CliError(
+      2,
+      `✗ --write-pipeline target '${checkoutDir}' origin (${originUrl}) does not match resolved source (${resolvedSrc})`,
+    );
+  }
+}
+
 export function parseArgs(argv: string[] = Bun.argv.slice(2), cfgOverride?: Config) {
   const get = (flag: string): string | undefined => {
     const i = argv.indexOf(flag);
@@ -192,6 +231,18 @@ export function parseSymrefHead(lsRemoteSymrefOut: string): string | undefined {
   return undefined;
 }
 
+export function hasDefaultBranchPathConflict(oldDefault: string | undefined, wantRefs: Iterable<string>): boolean {
+  if (!oldDefault) return false;
+  const oldRef = `refs/heads/${oldDefault}`;
+  const oldPrefix = `${oldRef}/`;
+  for (const ref of wantRefs) {
+    if (ref.startsWith(oldPrefix) || oldRef.startsWith(`${ref}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -201,33 +252,102 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function acquireLock(targetKey: string): () => void {
+function tryAcquireRecoveryMutex(mutexPath: string): (() => void) | null {
+  try {
+    const fd = openSync(mutexPath, "wx");
+    try {
+      writeFileSync(fd, String(process.pid));
+    } finally {
+      closeSync(fd);
+    }
+    return () => {
+      try {
+        unlinkSync(mutexPath);
+      } catch {
+        // ignore
+      }
+    };
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    try {
+      const pid = Number(readFileSync(mutexPath, "utf8").trim());
+      const st = statSync(mutexPath);
+      if ((Number.isInteger(pid) && pid > 0 && !isPidAlive(pid)) || Date.now() - st.mtimeMs > INCOMPLETE_LOCK_GRACE_MS) {
+        unlinkSync(mutexPath);
+      }
+    } catch {
+      // lost race or vanished
+    }
+    return null;
+  }
+}
+
+export function acquireLock(targetKey: string, lockDir = tmpdir()): () => void {
   const safe = targetKey.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const lockPath = join(tmpdir(), `ado-gh-mirror-${safe}.lock`);
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const lockPath = join(lockDir, `ado-gh-mirror-${safe}.lock`);
+  const mutexPath = `${lockPath}.recover`;
+  const token = randomUUID();
+
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const fd = openSync(lockPath, "wx");
-      writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
-      closeSync(fd);
-      return () => {
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, token, startedAt: new Date().toISOString() }));
+      } catch (writeErr) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
         try {
           unlinkSync(lockPath);
         } catch {
-          // ignore if already cleaned
+          // ignore
+        }
+        throw writeErr;
+      }
+      closeSync(fd);
+      return () => {
+        try {
+          const current = JSON.parse(readFileSync(lockPath, "utf8")) as { token?: string };
+          if (current.token === token) unlinkSync(lockPath);
+        } catch {
+          // ignore if already removed or replaced
         }
       };
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const releaseMutex = tryAcquireRecoveryMutex(mutexPath);
+      if (!releaseMutex) continue;
       try {
-        const info = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: number };
-        if (typeof info.pid === "number" && !isPidAlive(info.pid)) {
+        let stale = false;
+        let ownerPid: number | undefined;
+        try {
+          const raw = readFileSync(lockPath, "utf8");
+          if (!raw.trim()) {
+            stale = Date.now() - statSync(lockPath).mtimeMs > INCOMPLETE_LOCK_GRACE_MS;
+          } else {
+            const info = JSON.parse(raw) as { pid?: number };
+            ownerPid = info.pid;
+            stale = typeof info.pid === "number" ? !isPidAlive(info.pid) : Date.now() - statSync(lockPath).mtimeMs > INCOMPLETE_LOCK_GRACE_MS;
+          }
+        } catch {
+          try {
+            stale = Date.now() - statSync(lockPath).mtimeMs > INCOMPLETE_LOCK_GRACE_MS;
+          } catch {
+            stale = false;
+          }
+        }
+        if (stale) {
           unlinkSync(lockPath);
           continue;
         }
-        throw new CliError(1, `✗ another mirror sync for ${targetKey} is running (pid ${info.pid ?? "unknown"})`);
-      } catch (readErr: unknown) {
-        if (readErr instanceof CliError) throw readErr;
-        throw new CliError(1, `✗ another mirror sync for ${targetKey} holds ${lockPath}`);
+        throw new CliError(
+          1,
+          `✗ another mirror sync for ${targetKey} is running (pid ${ownerPid ?? "unknown"})`,
+        );
+      } finally {
+        releaseMutex();
       }
     }
   }
@@ -238,12 +358,13 @@ export function writePipeline(dest: string, repo: string, githubHost: string, de
   const rel = (cfg.pipelineFile ?? ".azure-pipeline-mirror-github.yaml").replace(/^\/+/, "");
   const file = join(dest, rel);
   mkdirSync(dirname(file), { recursive: true });
+  const yamlEscapedBranch = defaultBranch.replaceAll("'", "''");
   const body = readFileSync(TEMPLATE, "utf8")
-    .replaceAll("__GITHUB_REPO__", repo)
-    .replaceAll("__GITHUB_HOST__", githubHost)
-    .replaceAll("__DEFAULT_BRANCH__", defaultBranch)
-    .replaceAll("__VARIABLE_GROUP__", cfg.variableGroup ?? "github-mirror")
-    .replaceAll("__TOKEN_VARIABLE__", cfg.tokenVariable ?? "GITHUB_MIRROR_TOKEN");
+    .replaceAll("__GITHUB_REPO__", () => repo)
+    .replaceAll("__GITHUB_HOST__", () => githubHost)
+    .replaceAll("__DEFAULT_BRANCH__", () => yamlEscapedBranch)
+    .replaceAll("__VARIABLE_GROUP__", () => cfg.variableGroup ?? "github-mirror")
+    .replaceAll("__TOKEN_VARIABLE__", () => cfg.tokenVariable ?? "GITHUB_MIRROR_TOKEN");
   writeFileSync(file, body);
   console.log(`✓ pipeline written: ${file} (register with --yml-path /${rel} --branch ${defaultBranch})`);
 }
@@ -298,6 +419,15 @@ function main() {
     ? undefined
     : run(["git", "remote", "get-url", "origin"], { allowFail: true, timeoutMs: o.timeoutMs }).out;
   const src = resolveSource(o.source, o.adoBearer, originFallback);
+
+  if (o.writePipeline && !o.dryRun) {
+    const destOrigin = run(["git", "-C", o.writePipeline, "remote", "get-url", "origin"], {
+      allowFail: true,
+      timeoutMs: o.timeoutMs,
+    });
+    assertCheckoutMatchesSource(o.writePipeline, src, destOrigin.ok ? destOrigin.out : null);
+  }
+
   const name = o.name ?? basename(src).replace(/\.git$/, "");
   const repo = `${o.org}/${name}`;
   const dst = `https://${o.githubHost}/${repo}.git`;
@@ -426,8 +556,35 @@ function main() {
     if (want.size > 0) {
       const hasDefaultOnSource = Boolean(headSym && want.has(headSym));
       const needsDefaultUpdate = Boolean(hasDefaultOnSource && repoInfo?.default_branch !== detectedDefaultBranch);
+      const dfConflict = hasDefaultBranchPathConflict(repoInfo?.default_branch, want.keys());
 
-      if (needsDefaultUpdate) {
+      if (needsDefaultUpdate && dfConflict && headSym) {
+        // Break D/F conflicts (e.g. old default `main` -> new default `main/next`) via a temporary non-conflicting branch.
+        const tmpBranch = `__mirror-tmp-${Date.now()}`;
+        const headSha = want.get(headSym)!;
+        run(["git", ...ghPushCredArgs, "push", "--force", dst, `${headSha}:refs/heads/${tmpBranch}`], {
+          cwd: bare,
+          env: pushEnv,
+          timeoutMs: o.timeoutMs,
+        });
+        run(["gh", "api", "-X", "PATCH", `repos/${repo}`, "-f", `default_branch=${tmpBranch}`], {
+          env: ghEnv,
+          timeoutMs: o.timeoutMs,
+        });
+        run(
+          ["git", ...ghPushCredArgs, "push", "--atomic", "--force", "--prune", dst, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"],
+          { cwd: bare, env: pushEnv, timeoutMs: o.timeoutMs },
+        );
+        run(["gh", "api", "-X", "PATCH", `repos/${repo}`, "-f", `default_branch=${detectedDefaultBranch}`], {
+          env: ghEnv,
+          timeoutMs: o.timeoutMs,
+        });
+        run(["git", ...ghPushCredArgs, "push", dst, `:refs/heads/${tmpBranch}`], {
+          cwd: bare,
+          env: pushEnv,
+          timeoutMs: o.timeoutMs,
+        });
+      } else if (needsDefaultUpdate) {
         // Push new refs without --prune first so GitHub accepts creating the new default branch before pruning the old one.
         run(["git", ...ghPushCredArgs, "push", "--atomic", "--force", dst, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], {
           cwd: bare,

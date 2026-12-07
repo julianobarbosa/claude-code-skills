@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CliError,
+  acquireLock,
+  assertCheckoutMatchesSource,
+  hasDefaultBranchPathConflict,
   isAzureDevOpsHttpsHost,
   parseArgs,
   parseSymrefHead,
@@ -34,6 +37,15 @@ describe("Mirror URL and host validation", () => {
     );
   });
 
+  test("assertCheckoutMatchesSource rejects mismatched checkout origins", () => {
+    expect(() =>
+      assertCheckoutMatchesSource("/tmp/other", "https://dev.azure.com/org/proj/_git/repo-a", "https://org@dev.azure.com/org/proj/_git/repo-b.git"),
+    ).toThrow(CliError);
+    expect(() =>
+      assertCheckoutMatchesSource("/tmp/same", "https://dev.azure.com/org/proj/_git/repo-a", "https://org@dev.azure.com/org/proj/_git/repo-a.git"),
+    ).not.toThrow();
+  });
+
   test("validateVisibility rejects public", () => {
     expect(validateVisibility("private")).toBe("private");
     expect(validateVisibility("internal")).toBe("internal");
@@ -48,7 +60,7 @@ describe("Mirror URL and host validation", () => {
   });
 });
 
-describe("Mirror CLI parsing and helpers", () => {
+describe("Mirror CLI parsing, locks, and helpers", () => {
   test("parseArgs validates required values and defaults", () => {
     const parsed = parseArgs(["--github-org", "my-org", "--github-host", "ghes.example.com", "--ado-bearer"], {});
     expect(parsed.org).toBe("my-org");
@@ -73,26 +85,47 @@ describe("Mirror CLI parsing and helpers", () => {
     expect(refs.get("refs/tags/v1.0.0")).toBe("2222222222222222222222222222222222222222");
   });
 
-  test("parseSymrefHead extracts default branch ref", () => {
+  test("parseSymrefHead and hasDefaultBranchPathConflict handle D/F renames", () => {
     expect(parseSymrefHead("ref: refs/heads/trunk\tHEAD\nabcd\tHEAD")).toBe("refs/heads/trunk");
     expect(parseSymrefHead("abcd\tHEAD")).toBeUndefined();
+    expect(hasDefaultBranchPathConflict("main", ["refs/heads/main/next"])).toBe(true);
+    expect(hasDefaultBranchPathConflict("main/next", ["refs/heads/main"])).toBe(true);
+    expect(hasDefaultBranchPathConflict("main", ["refs/heads/trunk"])).toBe(false);
   });
 
-  test("writePipeline substitutes repo, host, default branch, and custom filename", () => {
+  test("writePipeline preserves literal $& and escapes single quotes in defaultBranch", () => {
     const dir = mkdtempSync(join(tmpdir(), "mirror-test-"));
     try {
-      writePipeline(dir, "org/repo", "ghes.example.com", "trunk", {
+      writePipeline(dir, "org/repo", "ghes.example.com", "feature/$&'test", {
         pipelineFile: ".azure/mirror.yml",
         variableGroup: "vg-mirror",
         tokenVariable: "GH_PAT",
       });
       const content = readFileSync(join(dir, ".azure/mirror.yml"), "utf8");
-      // Wait: ensure parent dir or relative filename works cleanly
       expect(content).toContain("value: org/repo");
       expect(content).toContain("value: ghes.example.com");
-      expect(content).toContain("- 'trunk'");
+      expect(content).toContain("- 'feature/$&''test'");
       expect(content).toContain("group: vg-mirror");
       expect(content).toContain("$(GH_PAT)");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("acquireLock blocks live lock and recovers old empty lockfile", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mirror-lock-"));
+    try {
+      const release = acquireLock("github.com/org/repo", dir);
+      expect(() => acquireLock("github.com/org/repo", dir)).toThrow(CliError);
+      release();
+
+      // Simulate an incomplete/abandoned empty lockfile past the grace window
+      const lockPath = join(dir, "ado-gh-mirror-github.com_org_repo.lock");
+      writeFileSync(lockPath, "");
+      const past = new Date(Date.now() - 10_000);
+      utimesSync(lockPath, past, past);
+      const release2 = acquireLock("github.com/org/repo", dir);
+      release2();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
