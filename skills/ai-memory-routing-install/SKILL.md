@@ -21,13 +21,18 @@ The always-loaded instruction block is owned by ai-memory only between these mar
 
 Refresh must replace the first complete marker-bounded block whose start and end delimiters appear alone on their own lines, preserving unrelated content before and after it. Ignore inline mentions of marker strings inside prose or code; they are not delimiters. If no complete line-delimited block exists, append the canonical block with one blank line of separation. Never edit unrelated instructions while refreshing ai-memory routing.
 
+Guard against concurrent user edits between inspection and write:
+
+- Prefer an exact-match targeted edit on the observed marker block (or exact append anchor) rather than rewriting the whole instruction file, so concurrent edits outside the markers are untouched and a concurrent edit to the marker block fails closed.
+- Revalidate the target file's content and marker state immediately before committing any write (via exact-match compare-and-swap or re-reading immediately prior to write): if the file appeared, changed, or gained/lost markers since inspection, abort and re-read instead of overwriting stale state.
+
 ## Managed skill marker
 
 Every ai-memory-managed `SKILL.md` file contains this ownership marker.
 
 `<!-- ai-memory-managed: routing-skill -->`
 
-Installers and uninstallers should overwrite or remove same-name skill files only when that marker is present, unless the user supplied an explicit force option. If a same-name skill lacks the marker, skip it with an actionable message so user-authored skills are preserved.
+Installers and uninstallers should overwrite or remove same-name skill files only when that marker is present, unless the user supplied an explicit force option. If a same-name skill lacks the marker, skip it with an actionable message so user-authored skills are preserved. Revalidate the target file's marker and contents at commit time (before overwriting, removing, or writing a new file) — if the file was modified or replaced with an unmanaged file after the initial check, abort/skip rather than clobbering concurrent changes.
 
 Global Grok installs also write `$GROK_HOME/rules/ai-memory-handoff.md` (default `~/.grok/rules/ai-memory-handoff.md`) with the ownership marker `<!-- ai-memory-managed: grok-handoff-rule -->`. Overwrite or uninstall that file only when the marker is present, unless the user supplied `--force`. Project-scope Grok skill installs leave that user rule alone.
 

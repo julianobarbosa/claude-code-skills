@@ -11,6 +11,7 @@ Use this skill only for deliberate durable wiki mutations. Routine session captu
 ## Tools in this cluster
 
 - `memory_write_page` writes or replaces a durable wiki page for permanent project knowledge.
+- `memory_write_pages_batch` writes 1–100 complete page versions atomically into one existing project (`workspace` + `project` or `project_id`). Every entry requires `create_only: true` or `expected_page_id`; if any precondition fails, nothing is written. It does not accept `session_id` or `scope`.
 - `memory_patch_page` atomically changes named Markdown sections in an existing
   page without re-emitting its frontmatter or unrelated body.
 - `memory_delete_page` removes a durable wiki page by exact path.
@@ -55,13 +56,17 @@ has deliberately requested that behavior.
 
 ## Writing a session's pages yourself
 
-When the user asks to consolidate the session you are taking part in, write its pages with your own model instead of the server's: read the session's raw observations first (the retrieval skill covers that read), then write each page with `memory_write_page` passing the same `session_id`, which records the session as evidence and settles its queued consolidation job. Match the server's multi-page layout, at most five pages:
+When the user asks to consolidate the session you are taking part in, write its pages with your own model instead of the server's: read the session's raw observations first (the retrieval skill covers that read), then write the session's pages matching the server's multi-page layout (at most five pages total):
 
-- `sessions/<session_id>.md`: the session narrative, `tier: "episodic"`, `kind: "fact"`.
-- `concepts/<slug>.md`: evergreen concept pages, `tier: "semantic"`, `kind: "fact"`.
-- `decisions/<short>.md`: ADR-style records of a choice made, `tier: "semantic"`, `kind: "decision"`.
-- `gotchas/<slug>.md`: failure modes and surprises, `tier: "semantic"`, `kind: "gotcha"`.
-- `_rules/<slug>.md`: a durable project convention written as a standalone instruction, `tier: "semantic"`, `kind: "rule"`.
+1. Split topical pages **first** (with `memory_write_page` passing `session_id`, or atomically via `memory_write_pages_batch` when `workspace` + `project` are known on an existing project and per-page `session_id` provenance is not needed; use `create_only: true` for new pages or `expected_page_id` from `memory_read_page` for updates):
+   - `concepts/<slug>.md`: evergreen concept pages, `tier: "semantic"`, `kind: "fact"`.
+   - `decisions/<short>.md`: ADR-style records of a choice made, `tier: "semantic"`, `kind: "decision"`.
+   - `gotchas/<slug>.md`: failure modes and surprises, `tier: "semantic"`, `kind: "gotcha"`.
+   - `_rules/<slug>.md`: a durable project convention written as a standalone instruction, `tier: "semantic"`, `kind: "rule"`.
+2. Session narrative **last**, only after all split pages succeed:
+   - `sessions/<session_id>.md`: the session narrative, `tier: "episodic"`, `kind: "fact"`, written with `memory_write_page` passing `session_id`.
+
+Only writing `sessions/<session_id>.md` stamps the session-page frontmatter and marks the session's pending consolidation job completed; writing split pages with `session_id` records session evidence without settling that job. Writing `sessions/<session_id>.md` last ensures an interruption does not mark the consolidation job completed with missing pages. If a compilation is interrupted mid-run, do not assume the queued job will re-run automatically: inspect existing pages (`memory_query` / `memory_read_page`), re-read `memory_read_session_observations`, complete any missing split pages using `create_only: true` or `expected_page_id`, and write or update `sessions/<session_id>.md` last.
 
 Only split out what the session actually established; a short session is one session page. Record what was said and done, and never turn a user's question into a confirmed decision.
 
@@ -102,7 +107,7 @@ What becomes easier, what becomes harder, what was given up.
 Rejected alternatives and WHY, so future sessions don't re-propose them.
 ```
 
-Pinned pages are exempt from retention decay and curation, and the auto-improvement path refuses to rewrite them — the record stays immutable unless a human unpins it. To supersede a decision, write a NEW page and set the old page's status line to `superseded by [[decisions/<new>]]`; never edit the old decision's substance. Note: ai-memory never touches files in the project repository — a `docs/adr/` directory managed there (by hand or by another tool) is outside ai-memory entirely; these wiki ADRs complement it for cross-session retrieval.
+Pinned pages are exempt from retention decay and curation, and the auto-improvement path refuses to rewrite them — the record stays immutable unless a human unpins it. To supersede a decision, write a NEW page and set the old page's status line to `superseded by [[decisions/<new>]]`; never edit the old decision's substance. (Note that `**Status:**` sits above the first `##` heading, so `memory_patch_page` cannot edit it.) Commit both changes atomically whenever possible: read the old page in full with `memory_read_page` (checking `truncated: false`, raising `max_chars` up to `64000` if needed so full content is never clipped), then submit both the new page (`create_only: true` or `expected_page_id`) and the updated old page (`expected_page_id: <old_page_id>`, preserving its existing metadata — `tier`, `kind`, `tags`, `pinned`, `entities`, `abstract`, `relations`, `source_files` — and decision substance) in one `memory_write_pages_batch` call (using `workspace` + `project`/`project_id` from `.ai-memory.toml` or `memory_briefing`'s `scope`). When batching is unavailable (e.g., cross-project supersession or unresolved scope), update the old page via `memory_write_page` with `expected_page_id` immediately after creating the new page; if the second write fails, report the unfinished supersession immediately and do not leave it silent. When recovering an interrupted supersession or spotting competing `accepted` decisions under `decisions/`, read both pages and complete the `superseded by [[decisions/<new>]]` update on the older page with `expected_page_id`. Note: ai-memory never touches files in the project repository — a `docs/adr/` directory managed there (by hand or by another tool) is outside ai-memory entirely; these wiki ADRs complement it for cross-session retrieval.
 
 ## Standing user/team preferences go to the cross-project profile
 
