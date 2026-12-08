@@ -1,7 +1,10 @@
 //! Git subprocess helpers. Always an argument array, never a shell.
 
-use crate::Platform;
-use std::io;
+use crate::{Platform, detect_kind, is_infra_path, is_k8s_manifest_content, is_yaml_path, parse_diff_name_status_z};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 /// Run `git` with `args`; stdout is returned untrimmed. stderr is inherited,
@@ -19,6 +22,26 @@ fn run_raw(args: &[&str]) -> io::Result<String> {
             args.join(" "),
             out.status
         )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Run `git` with `args`; stdout is returned untrimmed and stderr is captured
+/// (not inherited), returning the trimmed stderr message on non-zero exit.
+fn run_raw_capture(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run git: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("Command failed: git {} ({})", args.join(" "), out.status)
+        } else {
+            err
+        });
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -62,6 +85,164 @@ pub fn status_porcelain() -> String {
     run_raw(&["status", "--porcelain", "--untracked-files=normal"])
         .map(|s| s.trim_end_matches('\n').to_string())
         .unwrap_or_default()
+}
+
+/// NUL-delimited `git status --porcelain -z --untracked-files=normal`, untrimmed.
+/// Returns `Err` if git fails so preflight can fail closed.
+pub fn status_porcelain_z() -> Result<String, String> {
+    run_raw_capture(&["status", "--porcelain", "-z", "--untracked-files=normal"])
+}
+
+/// Expand untracked directory entries (`<dir>/`) to individual file paths so infra
+/// files inside newly created directories are still inspected, while keeping `untracked=`
+/// counts aligned with `--untracked-files=normal`.
+pub fn expand_untracked_paths(untracked: &[String]) -> Vec<String> {
+    if !untracked.iter().any(|p| p.ends_with('/')) {
+        return untracked.to_vec();
+    }
+    let Ok(out) = run_raw_capture(&["ls-files", "--others", "--exclude-standard", "-z"]) else {
+        return untracked.to_vec();
+    };
+    out.split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when `full_ref` resolves (`git rev-parse --verify --quiet`).
+pub fn ref_exists(full_ref: &str) -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", full_ref])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Repository working-tree root (`git rev-parse --show-toplevel`).
+pub fn top_level() -> Option<PathBuf> {
+    run(&["rev-parse", "--show-toplevel"])
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Refresh `<remote>/<target>` quietly, using Azure Bearer auth first when on Azure.
+pub fn fetch_target(kind: Platform, remote: &str, target: &str) -> bool {
+    let run_quiet = |envs: &[(String, String)]| -> bool {
+        Command::new("git")
+            .args(["fetch", "--quiet", "--", remote, target])
+            .envs(envs.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if kind == Platform::Azure {
+        let token = try_ado_token();
+        if !token.is_empty() {
+            let base = std::env::var("GIT_CONFIG_COUNT")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let url = remote_url(remote);
+            if run_quiet(&bearer_env(&token, &extra_header_key(&url), base)) {
+                return true;
+            }
+        }
+    }
+    run_quiet(&[])
+}
+
+/// Changed paths between `<remote>/<target>` and `head_ref`, preserving both old and new
+/// paths on renames. Fetches `<remote>/<target>` once if absent locally on a configured remote.
+pub fn committed_diff_paths(remote: &str, target: &str, head_ref: &str) -> Result<Vec<String>, String> {
+    let target_ref = format!("{remote}/{target}");
+    let full_target_ref = format!("refs/remotes/{remote}/{target}");
+    if !ref_exists(&full_target_ref) {
+        let url = remote_url(remote);
+        if !url.is_empty() {
+            let override_platform = std::env::var("SHIP_PLATFORM").ok();
+            let kind = detect_kind(&url, override_platform.as_deref());
+            let _ = fetch_target(kind, remote, target);
+        }
+    }
+    let range = format!("{target_ref}...{head_ref}");
+    let diff_z = run_raw_capture(&["diff", "--name-status", "-z", &range])?;
+    Ok(parse_diff_name_status_z(&diff_z))
+}
+
+/// Read up to `max_bytes` of a git object (`<ref>:<path>`), returning `None` on failure.
+pub fn show_object_prefix(spec: &str, max_bytes: usize) -> Option<String> {
+    let out = Command::new("git")
+        .args(["show", spec])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let end = out.stdout.len().min(max_bytes);
+    Some(String::from_utf8_lossy(&out.stdout[..end]).into_owned())
+}
+
+fn read_file_prefix(path: &std::path::Path, max_bytes: usize) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = f.read(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// Detect infrastructure files from paths plus YAML manifest content inspection for
+/// `.yaml`/`.yml` files whose paths use ordinary directory or file names.
+pub fn detect_infra_files(
+    paths: &[String],
+    repo_root: Option<&std::path::Path>,
+    check_worktree: bool,
+    git_refs: &[&str],
+    untracked: &HashSet<&str>,
+) -> Vec<String> {
+    const MAX_BYTES: usize = 65536;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for p in paths {
+        if p.is_empty() || !seen.insert(p.as_str()) {
+            continue;
+        }
+        if is_infra_path(p) {
+            out.push(p.clone());
+            continue;
+        }
+        if !is_yaml_path(p) {
+            continue;
+        }
+        let mut matched = false;
+        if check_worktree
+            && let Some(root) = repo_root
+            && let Some(disk) = read_file_prefix(&root.join(p), MAX_BYTES)
+            && is_k8s_manifest_content(&disk)
+        {
+            matched = true;
+        }
+        if !matched && !git_refs.is_empty() && !untracked.contains(p.as_str()) {
+            for r in git_refs {
+                let spec = format!("{r}:{p}");
+                if let Some(txt) = show_object_prefix(&spec, MAX_BYTES)
+                    && is_k8s_manifest_content(&txt)
+                {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            out.push(p.clone());
+        }
+    }
+    out
 }
 
 /// Short hash of HEAD (`git rev-parse --short HEAD`). Errors outside a repo and

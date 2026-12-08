@@ -6,6 +6,7 @@ use crate::{
     mentions_work_item, parse_related_ids, parse_tags, parse_work_item, tag_from_branch_prefix,
 };
 use regex::Regex;
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::sync::LazyLock;
 
@@ -44,6 +45,8 @@ pub struct Args {
     pub transition: Option<String>,
     /// Azure: set "complete linked work items after merging" to false instead of true.
     pub no_complete_transition: bool,
+    /// Confirm the adversarial infra review (references/infra-review.md) already passed.
+    pub infra_reviewed: bool,
 }
 
 /// The task titles: every `--task`, then each trimmed non-blank line of `--tasks-file`.
@@ -120,6 +123,42 @@ pub fn run(a: &Args) -> io::Result<u8> {
             &format!("work item {w} is both --work-item and --related; a related item is never linked to the PR"),
             2,
         );
+    }
+
+    let target_ref = format!("{}/{}", a.remote, a.target);
+    if git::ref_exists(&format!("refs/remotes/{target_ref}")) {
+        let remote_source = format!("{}/{}", a.remote, source);
+        let source_ref = if git::ref_exists(&format!("refs/remotes/{remote_source}")) {
+            remote_source
+        } else {
+            source.clone()
+        };
+        match git::committed_diff_paths(&a.remote, &a.target, &source_ref) {
+            Err(e) if !a.infra_reviewed => {
+                return fail(
+                    &format!("could not inspect PR diff '{target_ref}...{source_ref}' ({e}); verify the diff and pass --infra-reviewed if infrastructure review is satisfied"),
+                    3,
+                );
+            }
+            Ok(paths) => {
+                let empty = HashSet::new();
+                let infra = git::detect_infra_files(
+                    &paths,
+                    None,
+                    false,
+                    &[source_ref.as_str(), target_ref.as_str()],
+                    &empty,
+                );
+                if !infra.is_empty() && !a.infra_reviewed {
+                    let files_json = serde_json::to_string(&infra).unwrap_or_default();
+                    return fail(
+                        &format!("refusing to open PR with unreviewed infrastructure changes ({files_json}): run the adversarial review (references/infra-review.md) on '{target_ref}...{source_ref}' and re-run with --infra-reviewed"),
+                        3,
+                    );
+                }
+            }
+            Err(_) => {}
+        }
     }
 
     let url = git::remote_url(&a.remote);

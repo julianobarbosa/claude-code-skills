@@ -8,6 +8,8 @@
 // interpolated into a shell.
 
 import { execFileSync } from "node:child_process";
+import { openSync, readSync, closeSync, existsSync } from "node:fs";
+import { join } from "node:path";
 import * as azdev from "azure-devops-node-api";
 
 export type Platform = "azure" | "github" | "unknown";
@@ -27,6 +29,40 @@ export function sh(cmd: string, args: string[], opts: { allowFail?: boolean } = 
     if (opts.allowFail) return "";
     throw err;
   }
+}
+
+export interface ShResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+/** Run a command without trimming stdout (required for NUL-delimited or leading-space
+ *  git output) and capture stderr so callers can fail closed and report why. */
+export function shRaw(cmd: string, args: string[]): ShResult {
+  try {
+    const stdout = execFileSync(cmd, args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    return { ok: true, stdout, stderr: "" };
+  } catch (err: any) {
+    const stdout = typeof err?.stdout === "string" ? err.stdout : "";
+    const stderr = typeof err?.stderr === "string" ? err.stderr.trim() : String(err?.message ?? err);
+    return { ok: false, stdout, stderr };
+  }
+}
+
+/** Reject input git would read as an option (`-`) or refspec (`+` / `:`). */
+export function validateTarget(remote: string, branch?: string): string | null {
+  if (!remote || remote.startsWith("-")) {
+    return `invalid remote '${remote}': must not be empty or start with '-'`;
+  }
+  if (branch !== undefined && (!branch || branch.startsWith("-") || branch.startsWith("+") || branch.includes(":"))) {
+    return `invalid branch '${branch}': must not be empty, start with '-' or '+', or contain ':'`;
+  }
+  return null;
 }
 
 /** How many commits `source` carries that `target` does not, compared on the remote-tracking
@@ -257,6 +293,13 @@ export interface PorcelainStatus {
   untracked: string[];
 }
 
+export interface PorcelainZResult {
+  status: PorcelainStatus;
+  /** Original paths of working-tree renames (`R  new\0old\0`), so removals of
+   *  renamed infrastructure files are still detected even when the new name is non-infra. */
+  renamedFrom: string[];
+}
+
 /** Parse `git status --porcelain` (v1) output into staged / unstaged / untracked
  *  paths. Each line is `XY <path>`: X is the index (staged) column, Y the worktree
  *  (unstaged) column. `??` means untracked, `!!` ignored (skipped). A rename line is
@@ -281,17 +324,70 @@ export function parsePorcelainStatus(porcelain: string): PorcelainStatus {
   return { staged, unstaged, untracked };
 }
 
+/** Parse `git status --porcelain -z` (NUL-delimited, untrimmed) output.
+ *  Preserves leading spaces on the first line, avoids C-quoting of special chars
+ *  (including commas), and captures `orig_path` for renames (`R*` emits `XY new\0old\0`). */
+export function parsePorcelainZ(porcelainZ: string): PorcelainZResult {
+  const staged: string[] = [];
+  const unstaged: string[] = [];
+  const untracked: string[] = [];
+  const renamedFrom: string[] = [];
+  const tokens = porcelainZ.split("\0");
+  let i = 0;
+  while (i < tokens.length) {
+    const rec = tokens[i++];
+    if (!rec) continue;
+    const x = rec[0], y = rec[1];
+    const path = rec.slice(3);
+    if (x === "?" && y === "?") {
+      if (path) untracked.push(path);
+      continue;
+    }
+    if (x === "!" && y === "!") continue;
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      const orig = tokens[i++] ?? "";
+      if ((x === "R" || y === "R") && orig) renamedFrom.push(orig);
+    }
+    if (x !== " " && x !== "?") staged.push(path);
+    if (y !== " " && y !== "?") unstaged.push(path);
+  }
+  return { status: { staged, unstaged, untracked }, renamedFrom };
+}
+
+/** Parse `git diff --name-status -z` output, preserving BOTH old and new paths
+ *  for renames (`R<score>\0old\0new\0`) so removing or renaming away an infra file
+ *  still triggers review. */
+export function parseDiffNameStatusZ(diffZ: string): string[] {
+  const paths: string[] = [];
+  const tokens = diffZ.split("\0");
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i++];
+    if (!status) continue;
+    if (status.startsWith("R")) {
+      const oldPath = tokens[i++] ?? "";
+      const newPath = tokens[i++] ?? "";
+      if (oldPath) paths.push(oldPath);
+      if (newPath) paths.push(newPath);
+    } else if (status.startsWith("C")) {
+      i++; // copy source was not removed
+      const newPath = tokens[i++] ?? "";
+      if (newPath) paths.push(newPath);
+    } else {
+      const p = tokens[i++] ?? "";
+      if (p) paths.push(p);
+    }
+  }
+  return paths;
+}
+
 export interface ScopeAudit extends PorcelainStatus {
   ok: boolean;
   warning?: string;
 }
 
-/** Audit the working tree for scope creep before a ship commit. `ok` is false when
- *  anything is unstaged or untracked — the signal that a changed file might belong in
- *  this PR but is about to be left out (the PR #192 miss this guards against). The
- *  warning is a single human-readable line naming the at-risk files. */
-export function scopeAudit(porcelain: string): ScopeAudit {
-  const s = parsePorcelainStatus(porcelain);
+/** Build a ScopeAudit from an already-parsed PorcelainStatus. */
+export function scopeAuditFromStatus(s: PorcelainStatus): ScopeAudit {
   const ok = s.unstaged.length === 0 && s.untracked.length === 0;
   let warning: string | undefined;
   if (!ok) {
@@ -301,6 +397,147 @@ export function scopeAudit(porcelain: string): ScopeAudit {
     warning = `scope check: ${parts.join("; ")} — confirm these don't belong in this PR before committing`;
   }
   return { ...s, ok, warning };
+}
+
+/** Audit the working tree for scope creep before a ship commit. `ok` is false when
+ *  anything is unstaged or untracked — the signal that a changed file might belong in
+ *  this PR but is about to be left out (the PR #192 miss this guards against). The
+ *  warning is a single human-readable line naming the at-risk files. */
+export function scopeAudit(porcelain: string): ScopeAudit {
+  return scopeAuditFromStatus(parsePorcelainStatus(porcelain));
+}
+
+/** Paths whose change can expose or break running infrastructure: IaC, Kubernetes and
+ *  Helm manifests, GitOps (ArgoCD/Flux) objects. A match means the diff gets an adversarial
+ *  review before the PR opens (references/infra-review.md). It over-matches on purpose
+ *  (a values file in a docs example still triggers), because a missed infra diff costs
+ *  more than one review. */
+const INFRA_PATTERNS: RegExp[] = [
+  /\.(?:tf|tfvars|tofu|hcl|bicep|bicepparam)$/i,
+  /\.(?:tf|tfvars|tofu)\.json$/i,
+  /(?:^|\/)(?:[^/]*[-_])?(?:k8s|kubernetes|manifests|charts?|helm|argocd|argo-cd|gitops|kustomize|flux|fluxcd|crossplane)(?:[-_][^/]*)?\//i,
+  /(?:^|\/)(?:values|helmfile)[^/]*\.ya?ml$/i,
+  /(?:^|\/)(?:kustomization|Chart)\.ya?ml$/i,
+  /(?:^|\/)Chart\.lock$/i,
+  /(?:^|\/)templates\/.*\.tpl$/i,
+  /(?:^|\/)overlays\/[^/]+\/.*\.ya?ml$/i,
+  /(?:^|\/)[^/]*(?:application|appproject|applicationset|secretproviderclass|externalsecret|clustersecretstore|secretstore|sealedsecret|helmrelease|gitrepository|helmrepository|ocirepository|ciliumnetworkpolicy|networkpolicy|clusterrolebinding|clusterrole|rolebinding|serviceaccount|statefulset|daemonset|deployment|replicaset|ingress|httproute|virtualservice|destinationrule|authorizationpolicy|peerauthentication|poddisruptionbudget|horizontalpodautoscaler|persistentvolumeclaim|persistentvolume|storageclass|configmap|cronjob|clusterissuer)[^/]*\.ya?ml$/i,
+  /(?:^|\/)(?:[^/]*[-_.])?(?:service|namespace|rbac|gateway|issuer|certificate|secret|job|role)(?:[-_.][^/]*)?\.ya?ml$/i,
+];
+
+export function isInfraPath(path: string): boolean {
+  return INFRA_PATTERNS.some((re) => re.test(path));
+}
+
+export function infraFiles(paths: string[]): string[] {
+  return [...new Set(paths.filter((p) => p && isInfraPath(p)))];
+}
+
+const K8S_API_VERSION_RE = /^(?:---\s*)?(?:\s{0,4}(?:-\s+)?)apiVersion\s*:\s*\S+/m;
+const K8S_KIND_RE = /^(?:---\s*)?(?:\s{0,4}(?:-\s+)?)kind\s*:\s*\S+/m;
+
+/** True when YAML text looks like a Kubernetes or GitOps (ArgoCD/Flux/Crossplane)
+ *  manifest, catching ordinary paths and filenames outside `INFRA_PATTERNS`. */
+export function isK8sManifestContent(text: string): boolean {
+  const nonComment = text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join("\n");
+  return K8S_API_VERSION_RE.test(nonComment) && K8S_KIND_RE.test(nonComment);
+}
+
+function readFilePrefix(filePath: string, maxBytes = 65536): string | null {
+  try {
+    if (!existsSync(filePath)) return null;
+    const fd = openSync(filePath, "r");
+    try {
+      const buf = Buffer.allocUnsafe(maxBytes);
+      const n = readSync(fd, buf, 0, maxBytes, 0);
+      return buf.subarray(0, n).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+export interface DetectInfraOpts {
+  repoRoot?: string;
+  checkWorktree?: boolean;
+  /** Git refs to inspect via `git show <ref>:<path>` for YAML manifests (e.g. deleted,
+   *  renamed-away, or committed files). */
+  gitRefs?: string[];
+  /** Paths known to be untracked (skip `git show` lookups for them). */
+  untracked?: Set<string>;
+}
+
+/** Detect infrastructure files from paths plus YAML manifest content inspection for
+ *  `.yaml`/`.yml` files whose paths use ordinary directory or file names. */
+export function detectInfraFiles(paths: string[], opts: DetectInfraOpts = {}): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const p of paths) {
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    if (isInfraPath(p)) {
+      out.push(p);
+      continue;
+    }
+    if (!/\.ya?ml$/i.test(p)) continue;
+    let matched = false;
+    if (opts.checkWorktree && opts.repoRoot) {
+      const disk = readFilePrefix(join(opts.repoRoot, p));
+      if (disk !== null && isK8sManifestContent(disk)) {
+        matched = true;
+      }
+    }
+    if (!matched && opts.gitRefs?.length && !opts.untracked?.has(p)) {
+      for (const ref of opts.gitRefs) {
+        const res = shRaw("git", ["show", `${ref}:${p}`]);
+        if (res.ok && isK8sManifestContent(res.stdout.slice(0, 65536))) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (matched) out.push(p);
+  }
+  return out;
+}
+
+export interface CommittedDiffResult {
+  ok: boolean;
+  paths: string[];
+  error?: string;
+}
+
+/** Collect untracked file paths when `git status --porcelain -z` collapsed an
+ *  untracked directory to `<dir>/`. Keeps `untracked=` scope counts unchanged while
+ *  ensuring infra files inside new directories are inspected. */
+export function expandUntrackedPaths(untracked: string[]): string[] {
+  if (!untracked.some((p) => p.endsWith("/"))) return untracked;
+  const res = shRaw("git", ["ls-files", "--others", "--exclude-standard", "-z"]);
+  if (!res.ok) return untracked;
+  return res.stdout.split("\0").filter(Boolean);
+}
+
+/** Collect changed paths between `<remote>/<target>` and `headRef` using
+ *  `git diff --name-status -z`, preserving both old and new paths on renames.
+ *  If `<remote>/<target>` is absent locally on a configured remote, fetches it once
+ *  first. Failures return `{ ok: false }` so callers fail closed rather than assuming
+ *  an empty diff. */
+export function committedDiffPaths(remote: string, target: string, headRef = "HEAD"): CommittedDiffResult {
+  const targetRef = `${remote}/${target}`;
+  const fullTargetRef = `refs/remotes/${remote}/${target}`;
+  if (!sh("git", ["rev-parse", "--verify", "--quiet", fullTargetRef], { allowFail: true }) && remoteUrl(remote)) {
+    fetchTarget(remote, target);
+  }
+  const res = shRaw("git", ["diff", "--name-status", "-z", `${targetRef}...${headRef}`]);
+  if (!res.ok) {
+    return { ok: false, paths: [], error: res.stderr || `git diff ${targetRef}...${headRef} failed` };
+  }
+  return { ok: true, paths: parseDiffNameStatusZ(res.stdout) };
 }
 
 /** Best-effort extraction of a work-item id from a branch name or commit subject.

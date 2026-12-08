@@ -12,6 +12,7 @@ description: >-
 allowed-tools:
   - Bash
   - Read
+  - Agent
 metadata:
   platform: azure-devops, github
 ---
@@ -55,14 +56,16 @@ A terse `ship` / `ship it` means "do the delivery," not "explain it to me." Run 
 **minimal narration**: the preflight scope result (only if it's not clean), the `pr_url`, any
 created work-item ids, and the cleanup confirm. Don't recap session state, re-derive the plan out
 loud, or list every step before doing it — over-narrating a terse command is its own failure mode.
-The one thing that *does* warrant stopping is a `scope_clean=false` from preflight (step 0).
+The things that *do* warrant stopping are a `scope_clean=false` from preflight (step 0) and a
+blocking finding from the infra review (step 3b).
 
 ### 0. Preflight
 ```bash
-bun scripts/ship-preflight.ts     # anything to deliver? + working-tree scope audit
+bun scripts/ship-preflight.ts --remote <remote> --target <target>   # anything to deliver? + working-tree scope audit
 ```
-- It prints `commits_ahead_of_upstream`, `staged`/`unstaged`/`untracked` counts, and
-  `scope_clean=true|false`.
+- Pass the same `--remote` and `--target` (default `origin` and `main`; positional `[remote] [target]` also works) that `ship-pr.ts` will use.
+- It prints `commits_ahead_of_upstream`, `staged`/`unstaged`/`untracked` counts,
+  `scope_clean=true|false`, `review_required=true|false`, and (when true) `review_files=[...]` as a JSON array.
 - **If `scope_clean=false`, stop and surface the listed files to the user** before committing —
   confirm they're intentionally excluded. This is the PR #192 guard: a changed file in another
   directory left unstaged gets silently dropped from the PR. The check is advisory (it never
@@ -95,6 +98,14 @@ bun scripts/ship-push.ts         # pushes current branch, sets upstream
 On Azure DevOps, the push authenticates with an `az account get-access-token` Bearer header first
 (`push_ok=oauth-bearer`), and falls back to the stored git credential only when `az` is not logged
 in (`push_ok=normal`). See `references/azure-devops.md` for the mechanics.
+
+### 3b. Infra review (recheck final PR diff before step 4)
+After step 3 (push) and before step 4 (`ship-pr.ts`), re-run preflight with the **exact same `--remote` and `--target`** you will pass to `ship-pr.ts` so changes added, modified, or committed after step 0 are never missed:
+```bash
+bun scripts/ship-preflight.ts --remote <remote> --target <target>
+```
+Preflight inspects committed paths (including renames from old infra paths), working-tree paths, and Kubernetes/GitOps YAML manifest headers, and fails closed (`review_required=true`, `review_diff_failed=true`) if the target diff cannot be read.
+When `review_required=true`, use `Agent` (or another available cross-model reviewer tool) to spawn a read-only reviewer from a **different model family** with the brief in `references/infra-review.md`, `<remote>/<target>...HEAD`, and the `review_files=` JSON array before step 4. Blocking findings stop the PR. Once cleared (or explicitly overridden by the user), pass `--infra-reviewed` to `ship-pr.ts` (`ship-pr.ts` rechecks `<remote>/<target>...<source>` itself and exits 3 if unreviewed infra files are present). `false` skips this step, so docs-only and code-only ships stay fast. On a bare "ship", the review result is one line (`no blocking issues`, or the findings), not a recap.
 
 ### 4. Open the PR (+ ensure/link work item, + transition state)
 
@@ -281,10 +292,10 @@ does. The script prints `tag=`, `commit=`, `branch=`, `pushed=`.
 
 | Script | Does |
 |--------|------|
-| `bun scripts/ship-preflight.ts [remote]` | Anything-to-deliver + working-tree scope audit (`scope_clean=…`); advisory, never blocks. Run first |
+| `bun scripts/ship-preflight.ts [--remote R] [--target T]` | Anything-to-deliver + working-tree scope audit (`scope_clean=…`) + infra review trigger (`review_required=…`, JSON `review_files=[…]`); fails closed if diff fails. Run at step 0 and re-run after push before `ship-pr.ts` |
 | `bun scripts/ship-detect.ts [remote]` | Print platform + Azure coordinates + branch + inferred work item |
 | `bun scripts/ship-push.ts [-r remote] [-b branch]` | Push + set upstream; on Azure, `az` OAuth Bearer first, stored credential as fallback |
-| `bun scripts/ship-pr.ts --title … [opts]` | Open PR on the detected platform; ensure/create + link work item(s) (assigned to the configured user); optional Board transition; auto-tag from title/branch (override `--tag`, disable `--no-tag`); optional `--reviewer`/`--required-reviewer` (default `$SHIP_ADO_DEFAULT_REVIEWER`, disable `--no-reviewer`); pre-checks "Complete linked work items after merging" (disable `--no-complete-transition`) — work item + tags + reviewers packed into one create call on Azure |
+| `bun scripts/ship-pr.ts --title … [opts]` | Open PR on the detected platform; rechecks final diff and refuses unreviewed infra changes unless `--infra-reviewed` is passed; ensure/create + link work item(s) (assigned to the configured user); optional Board transition; auto-tag from title/branch (override `--tag`, disable `--no-tag`); optional `--reviewer`/`--required-reviewer` (default `$SHIP_ADO_DEFAULT_REVIEWER`, disable `--no-reviewer`); pre-checks "Complete linked work items after merging" (disable `--no-complete-transition`) — work item + tags + reviewers packed into one create call on Azure |
 | `bun scripts/ship-tag.ts <pr-id> [--add\|--remove "t1,t2"] [--list]` | Add / remove / list PR tags (Azure) or labels (GitHub) on an existing PR |
 | `bun scripts/ship-open.ts <url> [--profile <email>] [--dry-run]` | Open a PR/URL in a chosen browser **account profile** (email→profile via the browser's `Local State`); WSL→Edge/Chrome, macOS→Chrome/Edge; also `--list-profiles`, `--set-default` |
 | `bun scripts/ship-snapshot.ts [-m "para"]… [--daily] [--name <tag>] [--push]` | Save current state as an annotated **git tag** (date-named, self-describing subject); optional push (Azure: `az` OAuth Bearer first) |

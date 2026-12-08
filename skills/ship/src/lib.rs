@@ -249,6 +249,14 @@ pub struct PorcelainStatus {
     pub untracked: Vec<String>,
 }
 
+/// Result of parsing `git status --porcelain -z`: keeps `PorcelainStatus` counts intact
+/// while preserving `renamed_from` so renamed-away infra files still trigger review.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PorcelainZResult {
+    pub status: PorcelainStatus,
+    pub renamed_from: Vec<String>,
+}
+
 /// Parse `git status --porcelain` (v1) output. Each line is `XY <path>`: X is the
 /// index (staged) column, Y the worktree (unstaged) column. `??` is untracked,
 /// `!!` ignored (skipped). A rename or copy line is `old -> new`; the new path is
@@ -288,6 +296,83 @@ pub fn parse_porcelain_status(porcelain: &str) -> PorcelainStatus {
     st
 }
 
+/// Parse `git status --porcelain -z` (NUL-delimited, untrimmed) output.
+/// Captures `orig_path` for renames (`R*` emits `XY new\0old\0`).
+pub fn parse_porcelain_z(porcelain_z: &str) -> PorcelainZResult {
+    let mut res = PorcelainZResult::default();
+    let mut tokens = porcelain_z.split('\0').peekable();
+    while let Some(rec) = tokens.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let mut chars = rec.chars();
+        let x = chars.next();
+        let y = chars.next();
+        let path = rec
+            .char_indices()
+            .nth(3)
+            .map_or("", |(i, _)| &rec[i..]);
+        if x == Some('?') && y == Some('?') {
+            if !path.is_empty() {
+                res.status.untracked.push(path.to_string());
+            }
+            continue;
+        }
+        if x == Some('!') && y == Some('!') {
+            continue;
+        }
+        if (x == Some('R') || x == Some('C') || y == Some('R') || y == Some('C'))
+            && let Some(orig) = tokens.next()
+            && (x == Some('R') || y == Some('R'))
+            && !orig.is_empty()
+        {
+            res.renamed_from.push(orig.to_string());
+        }
+        if x != Some(' ') && x != Some('?') {
+            res.status.staged.push(path.to_string());
+        }
+        if y != Some(' ') && y != Some('?') {
+            res.status.unstaged.push(path.to_string());
+        }
+    }
+    res
+}
+
+/// Parse `git diff --name-status -z` output, preserving BOTH old and new paths for
+/// renames (`R<score>\0old\0new\0`) so removing or renaming away an infra file still
+/// triggers review.
+pub fn parse_diff_name_status_z(diff_z: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut tokens = diff_z.split('\0');
+    while let Some(status) = tokens.next() {
+        if status.is_empty() {
+            continue;
+        }
+        if status.starts_with('R') {
+            let old_path = tokens.next().unwrap_or("");
+            let new_path = tokens.next().unwrap_or("");
+            if !old_path.is_empty() {
+                paths.push(old_path.to_string());
+            }
+            if !new_path.is_empty() {
+                paths.push(new_path.to_string());
+            }
+        } else if status.starts_with('C') {
+            let _ = tokens.next();
+            let new_path = tokens.next().unwrap_or("");
+            if !new_path.is_empty() {
+                paths.push(new_path.to_string());
+            }
+        } else {
+            let p = tokens.next().unwrap_or("");
+            if !p.is_empty() {
+                paths.push(p.to_string());
+            }
+        }
+    }
+    paths
+}
+
 /// Result of [`scope_audit`]. `ok` is false when anything is unstaged or untracked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeAudit {
@@ -298,10 +383,8 @@ pub struct ScopeAudit {
     pub warning: Option<String>,
 }
 
-/// Audit the working tree for scope creep before a ship commit: the PR #192 miss,
-/// a changed file left out of the PR because it was never staged.
-pub fn scope_audit(porcelain: &str) -> ScopeAudit {
-    let status = parse_porcelain_status(porcelain);
+/// Build a [`ScopeAudit`] from an already-parsed [`PorcelainStatus`].
+pub fn scope_audit_from_status(status: PorcelainStatus) -> ScopeAudit {
     let ok = status.unstaged.is_empty() && status.untracked.is_empty();
     let warning = (!ok).then(|| {
         let mut parts: Vec<String> = Vec::new();
@@ -325,6 +408,66 @@ pub fn scope_audit(porcelain: &str) -> ScopeAudit {
         )
     });
     ScopeAudit { status, ok, warning }
+}
+
+/// Audit the working tree for scope creep before a ship commit: the PR #192 miss,
+/// a changed file left out of the PR because it was never staged.
+pub fn scope_audit(porcelain: &str) -> ScopeAudit {
+    scope_audit_from_status(parse_porcelain_status(porcelain))
+}
+
+static INFRA_PATTERNS: LazyLock<[Regex; 10]> = LazyLock::new(|| {
+    [
+        Regex::new(r"(?i)\.(?:tf|tfvars|tofu|hcl|bicep|bicepparam)$").unwrap(),
+        Regex::new(r"(?i)\.(?:tf|tfvars|tofu)\.json$").unwrap(),
+        Regex::new(r"(?i)(?:^|/)(?:[^/]*[-_])?(?:k8s|kubernetes|manifests|charts?|helm|argocd|argo-cd|gitops|kustomize|flux|fluxcd|crossplane)(?:[-_][^/]*)?/").unwrap(),
+        Regex::new(r"(?i)(?:^|/)(?:values|helmfile)[^/]*\.ya?ml$").unwrap(),
+        Regex::new(r"(?i)(?:^|/)(?:kustomization|Chart)\.ya?ml$").unwrap(),
+        Regex::new(r"(?i)(?:^|/)Chart\.lock$").unwrap(),
+        Regex::new(r"(?i)(?:^|/)templates/.*\.tpl$").unwrap(),
+        Regex::new(r"(?i)(?:^|/)overlays/[^/]+/.*\.ya?ml$").unwrap(),
+        Regex::new(r"(?i)(?:^|/)[^/]*(?:application|appproject|applicationset|secretproviderclass|externalsecret|clustersecretstore|secretstore|sealedsecret|helmrelease|gitrepository|helmrepository|ocirepository|ciliumnetworkpolicy|networkpolicy|clusterrolebinding|clusterrole|rolebinding|serviceaccount|statefulset|daemonset|deployment|replicaset|ingress|httproute|virtualservice|destinationrule|authorizationpolicy|peerauthentication|poddisruptionbudget|horizontalpodautoscaler|persistentvolumeclaim|persistentvolume|storageclass|configmap|cronjob|clusterissuer)[^/]*\.ya?ml$").unwrap(),
+        Regex::new(r"(?i)(?:^|/)(?:[^/]*[-_.])?(?:service|namespace|rbac|gateway|issuer|certificate|secret|job|role)(?:[-_.][^/]*)?\.ya?ml$").unwrap(),
+    ]
+});
+
+static K8S_API_VERSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^(?:---\s*)?(?:\s{0,4}(?:-\s+)?)apiVersion\s*:\s*\S+").unwrap());
+static K8S_KIND_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^(?:---\s*)?(?:\s{0,4}(?:-\s+)?)kind\s*:\s*\S+").unwrap());
+
+/// True when `path` matches the path-only infrastructure patterns (IaC, Kubernetes, Helm, GitOps).
+pub fn is_infra_path(path: &str) -> bool {
+    INFRA_PATTERNS.iter().any(|re| re.is_match(path))
+}
+
+/// Filter and dedupe paths matching `INFRA_PATTERNS`, keeping first-seen order.
+pub fn infra_files<S: AsRef<str>>(paths: &[S]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in paths {
+        let p = raw.as_ref();
+        if !p.is_empty() && is_infra_path(p) && !out.iter().any(|e| e == p) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+/// True when YAML text looks like a Kubernetes or GitOps (ArgoCD/Flux/Crossplane) manifest.
+pub fn is_k8s_manifest_content(text: &str) -> bool {
+    let non_comment: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    K8S_API_VERSION_RE.is_match(&non_comment) && K8S_KIND_RE.is_match(&non_comment)
+}
+
+/// True when `path` has a `.yaml` or `.yml` extension (case-insensitive).
+pub fn is_yaml_path(path: &str) -> bool {
+    path.rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
 }
 
 #[cfg(test)]
@@ -681,5 +824,74 @@ mod tests {
             scope_audit(" M a.ts\n?? b.ts").warning.unwrap(),
             "scope check: 1 changed but not staged (a.ts); 1 untracked (b.ts) \u{2014} confirm these don't belong in this PR before committing"
         );
+    }
+
+    #[test]
+    fn infra_files_matches_iac_k8s_helm_gitops_and_ignores_code() {
+        let hits = [
+            "envs/dev/main.tf",
+            "envs/dev/terraform.tfvars",
+            "envs/dev/prod.tfvars.json",
+            "envs/dev/backend.tf.json",
+            "backend.config.hcl",
+            "infra/main.bicep",
+            "infra/dev.bicepparam",
+            "k8s/apps/web/deployment.yaml",
+            "charts/api/templates/svc.yaml",
+            "helm-charts/api/templates/svc.yaml",
+            "helm-charts/api/templates/_helpers.tpl",
+            "templates/_helpers.tpl",
+            "overlays/prod/patch.yaml",
+            "argocd/root.yaml",
+            "argo-cd/apps/web.yaml",
+            "flux-system/gotk-sync.yaml",
+            "apps/web/values.prod.yaml",
+            "base/kustomization.yaml",
+            "chart/Chart.yaml",
+            "deploy/my-application.yaml",
+            "deploy/my-appproject.yaml",
+            "deploy/secretproviderclass.yaml",
+            "deploy/deployment.yaml",
+            "deploy/service.yaml",
+            "deploy/ingress.yaml",
+            "deploy/networkpolicy.yaml",
+            "deploy/externalsecret.yaml",
+        ];
+        assert_eq!(infra_files(&hits), hits);
+        assert!(infra_files(&[
+            "src/app.ts",
+            "README.md",
+            "skills/ship/SKILL.md",
+            ".github/workflows/ci.yaml",
+            "docs/values.md",
+            "docs/deployment.md",
+            "src/helm-client.ts",
+            "config/microservices.yaml",
+        ])
+        .is_empty());
+        assert_eq!(infra_files(&["a/main.tf", "a/main.tf"]), v(&["a/main.tf"]));
+    }
+
+    #[test]
+    fn k8s_manifest_content_matches_manifests_and_ignores_comments() {
+        assert!(is_k8s_manifest_content(
+            "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: web\n"
+        ));
+        assert!(is_k8s_manifest_content("---\napiVersion: apps/v1\nkind: Deployment\n"));
+        assert!(!is_k8s_manifest_content(
+            "# apiVersion: v1\n# kind: Pod\nname: ci\non: push\n"
+        ));
+    }
+
+    #[test]
+    fn porcelain_z_and_diff_z_preserve_renames_and_commas() {
+        let p = parse_porcelain_z(" M first.txt\0R  docs/notes.txt\0infra/a,b.tf\0?? untracked,file.yaml\0");
+        assert_eq!(p.status.staged, v(&["docs/notes.txt"]));
+        assert_eq!(p.status.unstaged, v(&["first.txt"]));
+        assert_eq!(p.status.untracked, v(&["untracked,file.yaml"]));
+        assert_eq!(p.renamed_from, v(&["infra/a,b.tf"]));
+
+        let d = parse_diff_name_status_z("R100\0infra/old.tf\0docs/moved.txt\0M\0src/app.ts\0C100\0src/a.ts\0src/b.ts\0");
+        assert_eq!(d, v(&["infra/old.tf", "docs/moved.txt", "src/app.ts", "src/b.ts"]));
     }
 }

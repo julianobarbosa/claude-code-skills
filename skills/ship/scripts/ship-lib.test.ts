@@ -16,7 +16,72 @@ import {
   adoParts,
   commitsAhead,
   patchesMissing,
+  infraFiles,
+  isK8sManifestContent,
+  parsePorcelainZ,
+  parseDiffNameStatusZ,
+  validateTarget,
 } from "./ship-lib.ts";
+
+describe("infraFiles (infra review trigger)", () => {
+  test("matches IaC, k8s/helm and GitOps paths", () => {
+    const hits = [
+      "envs/dev/main.tf", "envs/dev/terraform.tfvars", "envs/dev/prod.tfvars.json",
+      "envs/dev/backend.tf.json", "backend.config.hcl", "infra/main.bicep", "infra/dev.bicepparam",
+      "k8s/apps/web/deployment.yaml", "charts/api/templates/svc.yaml",
+      "helm-charts/api/templates/svc.yaml", "helm-charts/api/templates/_helpers.tpl",
+      "templates/_helpers.tpl", "overlays/prod/patch.yaml",
+      "argocd/root.yaml", "argo-cd/apps/web.yaml", "flux-system/gotk-sync.yaml",
+      "apps/web/values.prod.yaml", "base/kustomization.yaml", "chart/Chart.yaml",
+      "deploy/my-application.yaml", "deploy/my-appproject.yaml", "deploy/secretproviderclass.yaml",
+      "deploy/deployment.yaml", "deploy/service.yaml", "deploy/ingress.yaml",
+      "deploy/networkpolicy.yaml", "deploy/externalsecret.yaml",
+    ];
+    expect(infraFiles(hits)).toEqual(hits);
+  });
+  test("ignores code and docs", () => {
+    expect(infraFiles([
+      "src/app.ts", "README.md", "skills/ship/SKILL.md",
+      ".github/workflows/ci.yaml", "docs/values.md", "docs/deployment.md",
+      "src/helm-client.ts", "config/microservices.yaml",
+    ])).toEqual([]);
+  });
+  test("dedupes a path seen as committed and modified", () => {
+    expect(infraFiles(["a/main.tf", "a/main.tf"])).toEqual(["a/main.tf"]);
+  });
+});
+
+describe("isK8sManifestContent", () => {
+  test("matches ordinary Kubernetes and ArgoCD Application YAML", () => {
+    expect(isK8sManifestContent("apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: web\n")).toBe(true);
+    expect(isK8sManifestContent("---\napiVersion: apps/v1\nkind: Deployment\n")).toBe(true);
+    expect(isK8sManifestContent("{{- if .Values.enabled }}\napiVersion: v1\nkind: ConfigMap\n")).toBe(true);
+  });
+  test("ignores non-manifest YAML and comments", () => {
+    expect(isK8sManifestContent("# apiVersion: v1\n# kind: Pod\nname: ci\non: push\n")).toBe(false);
+    expect(isK8sManifestContent("services:\n  web:\n    image: nginx\n")).toBe(false);
+  });
+});
+
+describe("parsePorcelainZ & parseDiffNameStatusZ (renames + commas)", () => {
+  test("parsePorcelainZ keeps leading space on first line and captures rename source", () => {
+    const res = parsePorcelainZ(" M first.txt\0R  docs/notes.txt\0infra/a,b.tf\0?? untracked,file.yaml\0");
+    expect(res.status.staged).toEqual(["docs/notes.txt"]);
+    expect(res.status.unstaged).toEqual(["first.txt"]);
+    expect(res.status.untracked).toEqual(["untracked,file.yaml"]);
+    expect(res.renamedFrom).toEqual(["infra/a,b.tf"]);
+  });
+  test("parseDiffNameStatusZ preserves both old and new paths on renames", () => {
+    const out = parseDiffNameStatusZ("R100\0infra/old.tf\0docs/moved.txt\0M\0src/app.ts\0C100\0src/a.ts\0src/b.ts\0");
+    expect(out).toEqual(["infra/old.tf", "docs/moved.txt", "src/app.ts", "src/b.ts"]);
+  });
+  test("validateTarget rejects option-like or refspec values", () => {
+    expect(validateTarget("origin", "main")).toBeNull();
+    expect(validateTarget("--upload-pack=x", "main")).not.toBeNull();
+    expect(validateTarget("origin", "+main")).not.toBeNull();
+    expect(validateTarget("origin", "a:b")).not.toBeNull();
+  });
+});
 
 describe("patchesMissing (already-shipped guard)", () => {
   // Fake git: rev-parse succeeds for refs in `known`; cherry answers by head.
