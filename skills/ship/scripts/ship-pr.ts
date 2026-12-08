@@ -8,7 +8,7 @@
 //                  [--assignee UPN] [--work-item-type TYPE] [--no-create-work-item]
 //                  [--transition STATE] [--tag "t1,t2" ...] [--no-tag]
 //                  [--reviewer UPN ...] [--required-reviewer UPN ...] [--no-reviewer]
-//                  [--no-complete-transition] [--related ID ...] [--draft] [-r remote]
+//                  [--no-complete-transition] [--related ID ...] [--infra-reviewed] [--draft] [-r remote]
 //
 // Prerequisites in one shot: on Azure, the work item, tags/labels, and reviewers
 // are packed into the single createPullRequest call — no create-then-patch round
@@ -74,7 +74,8 @@ import { PullRequestStatus } from "azure-devops-node-api/interfaces/GitInterface
 import {
   currentBranch, remoteUrl, detectKind, adoParts, adoCredentials, adoConnection, adoAuthHeader,
   isAuthError, parseWorkItem, parseTags, githubToken, defaultTagsFromTitle, githubOwnerRepo,
-  parseRelatedIds, mentionsWorkItem, sh, commitsAhead, patchesMissing, fetchTarget,
+  parseRelatedIds, mentionsWorkItem, sh, shRaw, commitsAhead, patchesMissing, fetchTarget,
+  parseDiffNameStatusZ, detectInfraFiles, validateTarget,
 } from "./ship-lib.ts";
 
 function fail(msg: string, code = 1): never {
@@ -116,7 +117,7 @@ let title = "", body = "", bodyFile = "", target = "main", sourceBranch = "";
 let workItem = "", transition = "", remote = "origin", wiType = "Task";
 let assignee = process.env.SHIP_ADO_ASSIGNEE || "you@example.com";
 let draft = false, createWi = true, noTag = false, noReviewer = false;
-let noCompleteTransition = false;
+let noCompleteTransition = false, infraReviewed = false;
 const relatedFlags: string[] = [];
 const tasks: string[] = [];
 const tagFlags: string[] = [];
@@ -151,6 +152,7 @@ for (let i = 0; i < argv.length; i++) {
     case "--no-reviewer": noReviewer = true; break;
     case "--no-complete-transition": noCompleteTransition = true; break;
     case "--related": { const v = argv[++i]; if (v === undefined) fail("--related requires a value", 2); relatedFlags.push(v); break; }
+    case "--infra-reviewed": infraReviewed = true; break;
     case "--draft": draft = true; break;
     case "-r": case "--remote": remote = argv[++i]; break;
     case "-h": case "--help":
@@ -162,6 +164,8 @@ for (let i = 0; i < argv.length; i++) {
 }
 if (!title) fail("--title is required", 2);
 if (!sourceBranch) sourceBranch = currentBranch();
+const targetErr = validateTarget(remote, target) ?? validateTarget(remote, sourceBranch);
+if (targetErr) fail(`ship: ${targetErr}`, 2);
 // Branch-name inference is a last-resort heuristic for the no-flags case ONLY.
 // When the caller passed --task/--tasks-file they explicitly asked for item
 // creation — a number scraped from the branch must not preempt it (real incidents:
@@ -194,6 +198,27 @@ if (ahead === null)
 // landed another way (a parallel session shipped it). Opening the PR would re-deliver it.
 if (ahead && patchesMissing(remote, target, sourceBranch) === 0)
   fail(`every commit on '${sourceBranch}' is already on '${remote}/${target}' as an equivalent patch (\`git cherry ${remote}/${target} ${sourceBranch}\` shows only '-'): another session likely shipped it. Nothing to deliver; close the session instead.`, 3);
+
+// Recheck the final PR diff before opening the PR: a preflight run before commit/push
+// can go stale, or the caller may have passed a different --target/--remote/--source.
+const targetRef = `${remote}/${target}`;
+if (sh("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/${targetRef}`], { allowFail: true })) {
+  const remoteSourceRef = `${remote}/${sourceBranch}`;
+  const sourceRef = sh("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/${remoteSourceRef}`], { allowFail: true })
+    ? remoteSourceRef
+    : sourceBranch;
+  const diffRes = shRaw("git", ["diff", "--name-status", "-z", `${targetRef}...${sourceRef}`]);
+  if (!diffRes.ok && !infraReviewed) {
+    fail(`could not inspect PR diff '${targetRef}...${sourceRef}' (${diffRes.stderr || "git diff failed"}); verify the diff and pass --infra-reviewed if infrastructure review is satisfied`, 3);
+  }
+  if (diffRes.ok) {
+    const diffPaths = parseDiffNameStatusZ(diffRes.stdout);
+    const infra = detectInfraFiles(diffPaths, { checkWorktree: false, gitRefs: [sourceRef, targetRef] });
+    if (infra.length > 0 && !infraReviewed) {
+      fail(`refusing to open PR with unreviewed infrastructure changes (${JSON.stringify(infra)}): run the adversarial review (references/infra-review.md) on '${targetRef}...${sourceRef}' and re-run with --infra-reviewed`, 3);
+    }
+  }
+}
 
 const url = remoteUrl(remote);
 const kind = detectKind(url);

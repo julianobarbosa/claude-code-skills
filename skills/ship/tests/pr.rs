@@ -752,3 +752,37 @@ fn transition_flags_are_ignored_on_github() {
         with.stdout()
     );
 }
+
+#[test]
+fn pr_blocks_unreviewed_infra_changes_and_allows_infra_reviewed() {
+    let r = repo("infra-gate", "main", GH_URL);
+    let bare = Scratch::new("infra-gate-bare");
+    git(&bare.0, &["init", "-q", "--bare", "-b", "main"]);
+    git(&r.0, &["remote", "set-url", "origin", bare.0.to_str().unwrap()]);
+    git(&r.0, &["push", "-q", "-u", "origin", "main"]);
+    git(&r.0, &["remote", "set-url", "origin", GH_URL]);
+
+    git(&r.0, &["checkout", "-q", "-b", "feat/infra"]);
+    std::fs::create_dir_all(r.0.join("apps/prod")).unwrap();
+    std::fs::write(
+        r.0.join("apps/prod/app.yaml"),
+        "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: app\n",
+    )
+    .unwrap();
+    git(&r.0, &["add", "."]);
+    git(
+        &r.0,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add argo app"],
+    );
+
+    let m = Mock::start(vec![]);
+    let blocked = run_ok(&r, &m, &["--title", "feat: add app"]);
+    assert_eq!(blocked.code(), 3, "{}", blocked.stderr());
+    assert!(blocked.stderr().contains("apps/prod/app.yaml"), "{}", blocked.stderr());
+    assert!(blocked.stderr().contains("--infra-reviewed"), "{}", blocked.stderr());
+    assert!(m.requests().is_empty());
+
+    let allowed = run_ok(&r, &m, &["--title", "feat: add app", "--infra-reviewed"]);
+    assert_eq!(allowed.code(), 0, "{}", allowed.stderr());
+    assert!(!m.requests().is_empty());
+}

@@ -19,11 +19,20 @@ enum Command {
         #[arg(default_value = "origin")]
         remote: String,
     },
-    /// Check there is something to deliver and that no changed file is left out of scope
+    /// Check there is something to deliver, working-tree scope, and infra review trigger
     Preflight {
-        /// Accepted for parity with the TS script, which ignores it
-        #[arg(value_name = "REMOTE", default_value = "origin")]
-        remote: String,
+        /// Git remote to compare against
+        #[arg(value_name = "REMOTE")]
+        remote_pos: Option<String>,
+        /// Target branch to compare against
+        #[arg(value_name = "TARGET")]
+        target_pos: Option<String>,
+        /// Git remote to compare against (overrides positional REMOTE)
+        #[arg(short, long, allow_hyphen_values = true, overrides_with = "remote")]
+        remote: Option<String>,
+        /// Target branch to compare against (overrides positional TARGET)
+        #[arg(long, allow_hyphen_values = true, overrides_with = "target")]
+        target: Option<String>,
     },
     /// Push the current branch and set upstream (Azure: az Bearer token first)
     Push {
@@ -99,6 +108,9 @@ enum Command {
         /// Azure-only: leave "complete linked work items after merging" unticked on the PR
         #[arg(long, overrides_with = "no_complete_transition")]
         no_complete_transition: bool,
+        /// Confirm the adversarial infra review (references/infra-review.md) already passed
+        #[arg(long)]
+        infra_reviewed: bool,
     },
     /// Add, remove or list the tags of an existing pull request (Azure tags, GitHub labels)
     Tag {
@@ -162,7 +174,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Detect { remote } => ship::detect::run(&remote).map(|()| 0),
-        Command::Preflight { remote: _ } => ship::preflight::run().map(|()| 0),
+        Command::Preflight { remote_pos, target_pos, remote, target } => {
+            let remote = remote.or(remote_pos).unwrap_or_else(|| "origin".to_string());
+            let target = target.or(target_pos).unwrap_or_else(|| "main".to_string());
+            ship::preflight::run(&remote, &target)
+        }
         Command::Push { remote, branch } => ship::push::run(&remote, branch.as_deref()),
         Command::Pr {
             title,
@@ -186,6 +202,7 @@ fn main() -> ExitCode {
             work_item_type,
             transition,
             no_complete_transition,
+            infra_reviewed,
         } => ship::pr::run(&ship::pr::Args {
             title,
             body,
@@ -208,6 +225,7 @@ fn main() -> ExitCode {
             work_item_type,
             transition,
             no_complete_transition,
+            infra_reviewed,
         }),
         Command::Tag { id, pr, add, remove, list, remote } => {
             ship::tag::run(&ship::tag::Args { id, pr, add, remove, list, remote })

@@ -1,9 +1,11 @@
 # Infra review lens
 
-Runs when `ship-preflight.ts` prints `review_required=true`: the change touches IaC,
-Kubernetes/Helm manifests or GitOps objects (`review_files=` lists them). It happens after
-the push and before `ship-pr.ts`. A blocking finding stops the PR until it is fixed or the
-user explicitly ships over it, in which case the finding goes into the PR body.
+Runs when `ship-preflight.ts` (re-run after push with the PR's `--remote` and `--target`)
+prints `review_required=true`: the change touches IaC, Kubernetes/Helm manifests or GitOps
+objects (`review_files=` lists them as a JSON array), or the target diff failed closed
+(`review_diff_failed=true`). It happens after the push and before `ship-pr.ts`. A blocking
+finding stops the PR until it is fixed or the user explicitly ships over it, in which case
+the finding goes into the PR body. Once cleared, pass `--infra-reviewed` to `ship-pr.ts`.
 
 ## Who reviews
 
@@ -41,7 +43,7 @@ same-family agent in read-only audit mode and say so in the PR body.
 
 ## Reading the result
 
-- `no blocking issues`: continue to `ship-pr.ts`.
+- `no blocking issues`: continue to `ship-pr.ts --infra-reviewed`.
 - Any blocking finding: surface it to the user verbatim with its evidence, and do not open
   the PR. A "fix" from the user licenses fixing every listed finding, then re-running the
   review on the new diff.

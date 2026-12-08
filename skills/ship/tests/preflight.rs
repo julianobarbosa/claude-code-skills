@@ -70,7 +70,11 @@ fn commit(dir: &Path, msg: &str) {
 }
 
 fn write(dir: &Path, name: &str, body: &str) {
-    std::fs::write(dir.join(name), body).unwrap();
+    let p = dir.join(name);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(p, body).unwrap();
 }
 
 fn preflight(dir: &Path, extra: &[&str]) -> Output {
@@ -115,7 +119,8 @@ fn clean_and_pushed_prints_zeros_and_no_warnings() {
          staged=0\n\
          unstaged=0\n\
          untracked=0\n\
-         scope_clean=true\n"
+         scope_clean=true\n\
+         review_required=false\n"
     );
     assert_eq!(stderr(&o), "");
 }
@@ -131,11 +136,12 @@ fn two_local_commits_after_upstream_count_as_ahead() {
     let o = preflight(&r.0, &[]);
     assert_eq!(o.status.code(), Some(0));
     assert!(stdout(&o).contains("commits_ahead_of_upstream=2\n"), "{}", stdout(&o));
-    assert!(stdout(&o).ends_with("scope_clean=true\n"));
+    assert!(stdout(&o).contains("scope_clean=true\n"), "{}", stdout(&o));
+    assert!(stdout(&o).ends_with("review_required=false\n"), "{}", stdout(&o));
 }
 
 #[test]
-fn no_upstream_reports_zero_ahead_and_exits_zero() {
+fn no_upstream_reports_zero_ahead_and_fails_closed_for_missing_target_diff() {
     let r = Scratch::repo("noup");
     let o = preflight(&r.0, &[]);
     assert_eq!(o.status.code(), Some(0));
@@ -146,8 +152,11 @@ fn no_upstream_reports_zero_ahead_and_exits_zero() {
          staged=0\n\
          unstaged=0\n\
          untracked=0\n\
-         scope_clean=true\n"
+         scope_clean=true\n\
+         review_required=true\n\
+         review_diff_failed=true\n"
     );
+    assert!(stderr(&o).contains("failing closed with review_required=true"), "{}", stderr(&o));
 }
 
 #[test]
@@ -165,7 +174,8 @@ fn staged_only_is_clean() {
          staged=2\n\
          unstaged=0\n\
          untracked=0\n\
-         scope_clean=true\n"
+         scope_clean=true\n\
+         review_required=false\n"
     );
     assert_eq!(stderr(&o), "");
 }
@@ -186,7 +196,8 @@ fn mixed_tree_counts_each_and_warns_on_stderr() {
          staged=1\n\
          unstaged=1\n\
          untracked=1\n\
-         scope_clean=false\n"
+         scope_clean=false\n\
+         review_required=false\n"
     );
     assert_eq!(
         stderr(&o),
@@ -203,7 +214,7 @@ fn rename_counts_once_as_staged() {
     let o = preflight(&r.0, &[]);
     assert_eq!(o.status.code(), Some(0));
     assert!(stdout(&o).contains("staged=1\nunstaged=0\n"), "{}", stdout(&o));
-    assert!(stdout(&o).ends_with("scope_clean=true\n"));
+    assert!(stdout(&o).contains("scope_clean=true\n"), "{}", stdout(&o));
 }
 
 #[test]
@@ -247,7 +258,8 @@ fn lone_unstaged_first_line_is_unstaged_not_staged() {
          staged=0\n\
          unstaged=1\n\
          untracked=0\n\
-         scope_clean=false\n"
+         scope_clean=false\n\
+         review_required=false\n"
     );
     assert_eq!(
         stderr(&o),
@@ -257,12 +269,104 @@ fn lone_unstaged_first_line_is_unstaged_not_staged() {
 }
 
 #[test]
-fn remote_argument_is_accepted_and_ignored() {
-    let r = Scratch::repo("remote");
-    let with = preflight(&r.0, &["whatever"]);
-    let without = preflight(&r.0, &[]);
-    assert_eq!(with.status.code(), Some(0));
-    assert_eq!(stdout(&with), stdout(&without));
+fn remote_and_target_select_the_comparison_base() {
+    let (r, _bare) = Scratch::repo_with_upstream("target-select");
+    let upstream_bare = Scratch::new("target-select-upstream");
+    git(&upstream_bare.0, &["init", "-q", "--bare", "-b", "release"]);
+    git(&r.0, &["remote", "add", "upstream", upstream_bare.0.to_str().unwrap()]);
+    // upstream/release is at the initial commit (no infra).
+    git(&r.0, &["push", "-q", "upstream", "main:release"]);
+
+    // Advance main (and origin/main) with an infra commit, then check out feat/x from main
+    // with a non-infra commit. Relative to origin/main there are no infra changes, while
+    // relative to upstream/release the PR carries envs/prod.tfvars.json.
+    write(&r.0, "envs/prod.tfvars.json", "{}\n");
+    git(&r.0, &["add", "."]);
+    commit(&r.0, "infra on main");
+    git(&r.0, &["push", "-q", "origin", "main"]);
+    git(&r.0, &["checkout", "-q", "-b", "feat/x"]);
+    write(&r.0, "README.md", "docs\n");
+    git(&r.0, &["add", "."]);
+    commit(&r.0, "docs on feat");
+
+    let default_o = preflight(&r.0, &[]);
+    assert!(stdout(&default_o).contains("review_required=false\n"), "{}", stdout(&default_o));
+
+    let flags_o = preflight(&r.0, &["--remote", "upstream", "--target", "release"]);
+    assert_eq!(flags_o.status.code(), Some(0));
+    assert!(stdout(&flags_o).contains("review_required=true\n"), "{}", stdout(&flags_o));
+    assert!(
+        stdout(&flags_o).contains("review_files=[\"envs/prod.tfvars.json\"]\n"),
+        "{}",
+        stdout(&flags_o)
+    );
+
+    let pos_o = preflight(&r.0, &["upstream", "release"]);
+    assert_eq!(stdout(&pos_o), stdout(&flags_o));
+}
+
+#[test]
+fn detects_manifests_tfvars_json_helm_charts_commas_and_renames() {
+    let (r, _bare) = Scratch::repo_with_upstream("infra-all");
+    write(&r.0, "envs/a,b/main.tf", "resource \"null_resource\" \"x\" {}\n");
+    write(&r.0, "envs/dev/app.tfvars.json", "{}\n");
+    write(&r.0, "helm-charts/web/templates/svc.yaml", "kind: Service\n");
+    write(
+        &r.0,
+        "apps/prod/billing.yaml",
+        "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: billing\n",
+    );
+    write(&r.0, "old/cluster.tf", "terraform {}\n");
+    git(&r.0, &["add", "."]);
+    commit(&r.0, "add infra");
+    git(&r.0, &["push", "-q", "origin", "main"]);
+
+    git(&r.0, &["checkout", "-q", "-b", "feat/remove-infra"]);
+    std::fs::create_dir_all(r.0.join("docs")).unwrap();
+    // Rename an infra file to a non-infra name (committed) and an ordinary-named K8s manifest (staged).
+    git(&r.0, &["mv", "old/cluster.tf", "docs/renamed.txt"]);
+    commit(&r.0, "rename committed tf");
+    git(&r.0, &["mv", "apps/prod/billing.yaml", "docs/notes.txt"]);
+
+    let o = preflight(&r.0, &[]);
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    assert!(out.contains("review_required=true\n"), "{out}");
+    assert!(out.contains("review_files=[\"old/cluster.tf\",\"apps/prod/billing.yaml\"]\n"), "{out}");
+
+    // Also verify new untracked files of each extended infra layout trigger review.
+    write(&r.0, "helm-charts/api/templates/cm.yaml", "kind: ConfigMap\n");
+    write(&r.0, "envs/stage/vars.tfvars.json", "{}\n");
+    write(
+        &r.0,
+        "generic/manifest.yml",
+        "apiVersion: apps/v1\nkind: Deployment\n",
+    );
+    let o2 = preflight(&r.0, &[]);
+    let out2 = stdout(&o2);
+    assert!(out2.contains("helm-charts/api/templates/cm.yaml"), "{out2}");
+    assert!(out2.contains("envs/stage/vars.tfvars.json"), "{out2}");
+    assert!(out2.contains("generic/manifest.yml"), "{out2}");
+}
+
+#[test]
+fn comma_in_infra_path_is_json_encoded() {
+    let (r, _bare) = Scratch::repo_with_upstream("comma");
+    write(&r.0, "envs/a,b/main.tf", "terraform {}\n");
+    let o = preflight(&r.0, &[]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        stdout(&o).contains("review_files=[\"envs/a,b/main.tf\"]\n"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn invalid_remote_or_target_exits_two() {
+    let r = Scratch::repo("bad-arg");
+    let o = preflight(&r.0, &["--target", "+main"]);
+    assert_eq!(o.status.code(), Some(2));
 }
 
 #[test]
