@@ -1,0 +1,10 @@
+{
+  "service": "doc-converter",
+  "engine": "markitdown",
+  "defaults": {
+    "parallel_jobs": 4,
+    "inline_line_limit": 200,
+    "overwrite": false
+  },
+  "supported_formats": ["pdf", "docx", "pptx", "xlsx", "html", "csv", "json", "xml", "ipynb", "epub", "zip"]
+}

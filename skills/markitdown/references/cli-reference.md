@@ -19,12 +19,28 @@ markitdown [OPTIONS] [INPUT_FILE]
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--output` | `-o` | Output file path (default: stdout) |
+| `--extension` | `-x` | Extension hint for stdin or extensionless files (e.g., `-x .html`) |
+| `--charset` | `-c` | Character encoding hint for input (e.g., `-c UTF-8`) |
 | `--use-plugins` | | Enable third-party plugins |
 | `--list-plugins` | | List installed plugins and exit |
 | `--docintel` | `-d` | Use Azure Document Intelligence |
 | `--endpoint` | `-e` | Azure Document Intelligence endpoint URL |
 | `--help` | `-h` | Show help message |
 | `--version` | | Show version |
+
+## Installation (Preferred)
+
+```bash
+# Preferred (isolated tool environment, fastest)
+uv tool install 'markitdown[all]'
+
+# Upgrade
+uv tool upgrade 'markitdown[all]'
+
+# Alternatives
+pipx install 'markitdown[all]'
+pip install --user 'markitdown[all]'
+```
 
 ## Usage Examples
 
@@ -50,14 +66,14 @@ markitdown data.xlsx -o data.md
 ### Piping Input
 
 ```bash
-# Pipe file content
-cat document.pdf | markitdown > output.md
+# Pipe file content with extension hint
+cat page.html | markitdown -x .html > output.md
 
-# Download and convert
-curl -s "https://example.com/doc.pdf" | markitdown > output.md
+# Download and convert with explicit charset
+curl -s "https://example.com/doc.csv" | markitdown -x .csv -c UTF-8 > output.md
 
 # From clipboard (macOS)
-pbpaste | markitdown
+pbpaste | markitdown -x .html
 ```
 
 ### Batch Processing
