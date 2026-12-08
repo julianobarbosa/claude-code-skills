@@ -16,11 +16,12 @@ This repository contains modular skills that extend Claude's capabilities with s
 | `azure-ad-sso` | Azure AD OAuth2/OIDC SSO integration for Kubernetes applications |
 | `keyvault-csi-driver` | Azure Key Vault + CSI Driver integration for Kubernetes secrets management |
 
-### Azure & Cloud (6)
+### Azure & Cloud (7)
 
 | Skill | Description |
 |-------|-------------|
 | `az-aks-agent` | Azure AKS Agentic CLI - AI-powered troubleshooting and insights for AKS |
+| `aks-workload-onboarding` | Prepare repository-native private AKS environments, operator bootstrap handoffs, and first-workload readiness evidence |
 | `azure-devops` | Comprehensive Azure DevOps REST API for work items, pipelines, repos, and more |
 | `azure-devops-wiki` | Azure DevOps Wiki management and automation |
 | `using-cloud-cli` | AWS & GCP CLI usage patterns and best practices |
