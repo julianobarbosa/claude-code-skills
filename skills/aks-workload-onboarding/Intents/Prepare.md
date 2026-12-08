@@ -1,0 +1,52 @@
+# Prepare
+
+A repository-native environment blueprint and, when implementation is requested, the corresponding Terraform and GitOps changes.
+
+## Ideal State
+
+- The blueprint identifies the target, repository revision, canonical instructions, selected reference environment and capability differences. Existing target files and pending work are accounted for before any edit.
+- Required inputs have an authoritative source or a named unresolved owner. No region, resource group, CIDR, identity, state container, ingress name or production classification is inferred from a copied literal.
+- The source changes reuse the approved module compositions and span every owning surface in `References/Blueprint.md`, including hub-side dependencies. New environment references cannot silently retain the source environment's credentials, destinations or addresses.
+- Local validation and rendered resource kinds are checked against the repository's existing checks and AppProject permissions. The report distinguishes source validation from a live plan and deployed readiness.
+- The blueprint and unfinished dependencies are saved in the consuming repository's established planning location, so Bootstrap can resume without reconstructing decisions from chat.
+
+## Anti-criteria
+
+- No implementation on a plan-only request, no overwriting existing work, and no blind whole-directory clone of a reference environment.
+- No new public endpoint, shared production/non-production state, credential literal, privilege expansion or policy exception as an incidental consequence of scaffolding.
+- No fabricated recipe, source path, allocation or approval. If required context cannot be obtained from authorized sources, identify the missing input and complete only the independent work.
+- No Terraform initialization described as read-only unless the existing backend state has been checked; a missing or zero-byte state can be written by initialization.
+
+## Evals
+
+- compiled: Assess the blueprint and diff against the required outcomes and exclusions in this intent; inventory-tool tests alone do not verify the blueprint.
+
+## Inputs
+
+Read the consuming repository's instructions, questionnaire/input schema, relevant decisions, source environment and selected platform/hub roots. The inventory points to conventional locations without reading their contents. Read `References/Blueprint.md` for the ownership map.
+
+## Safety gates
+
+- Resolve workload scope and baseline class before source changes. Production eligibility follows the repository's explicit policy, never a development example.
+- Network allocations use the repository's ledger and authorized overlap probe. Shared resource groups are enumerated before cloud operations; existing ownership determines whether a resource is consumed, vended or imported.
+- Execute only repository-approved validation/plan commands whose effects are understood. Applies, first-time backend creation and other live writes belong in the operator handoff.
+
+## Tool contract
+
+```bash
+bun "$SKILL_DIR/Tools/InspectRepository.ts" --repo "$REPO" --env "$ENV" --json
+```
+
+Exit 0 means an inventory was produced, not that the target exists in Azure. Exit 1 means inspection failed; exit 2 means invalid arguments.
+
+### Intent-to-Flag Mapping
+
+| Request | Flags | Effect |
+| --- | --- | --- |
+| Inspect the workload checkout | `--repo "$REPO" --env "$ENV"` | Human-readable metadata inventory |
+| Prepare structured context | Add `--json` | Same inventory as JSON |
+| See supported arguments | `--help` | Local help, no repository access |
+
+## Output format
+
+Return the blueprint path, selected baseline and differences, files changed or proposed, owning roots, validation evidence, and unresolved prerequisites. Use repository-relative paths in records; keep sensitive values in their authorized store.
