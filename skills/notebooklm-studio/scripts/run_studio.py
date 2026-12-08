@@ -15,6 +15,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 DEFAULT_PERSONA = (
     "Atue como analista técnico sênior. Responda SEMPRE em português brasileiro (pt-BR). "
@@ -42,13 +43,72 @@ SUPPORTED_KEYS: tuple[str, ...] = (
 
 USABLE_STATUSES: frozenset[str] = frozenset({"completed", "in_progress", "pending"})
 
+UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+URL_PATH_RE = re.compile(
+    r"^/notebook/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/?$"
+)
+NOTEBOOKLM_HOSTS: frozenset[str] = frozenset({"notebooklm.google.com", "notebook.google.com"})
+DEFAULT_PERSONA_CONFIG = "persona_config.json"
+
+# Supported notebooklm CLI v0.8.6 error codes emitted before CREATE_ARTIFACT RPC dispatch
+# (when `unconfirmed` is False and `commit_state` is absent or "not_sent").
+PRE_SUBMISSION_ERROR_CODES: frozenset[str] = frozenset(
+    {"VALIDATION_ERROR", "CONFIG_ERROR", "AUTH_ERROR", "NOT_FOUND"}
+)
+
 
 def extract_notebook_id(raw: str) -> str:
-    m = re.search(
-        r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
-        raw,
+    """Validate and return the canonical lowercase UUID from a documented URL or UUID."""
+    candidate = raw.strip()
+    if not candidate:
+        raise ValueError("Notebook identifier cannot be empty.")
+    if UUID_RE.fullmatch(candidate):
+        return candidate.lower()
+    parsed = urlparse(candidate)
+    if parsed.scheme == "https" and parsed.netloc.lower() in NOTEBOOKLM_HOSTS:
+        match = URL_PATH_RE.fullmatch(parsed.path)
+        if match:
+            return match.group(1).lower()
+    raise ValueError(
+        f"Invalid notebook identifier {raw!r}: expected a UUID or "
+        "https://notebooklm.google.com/notebook/<uuid> (or https://notebook.google.com/notebook/<uuid>)."
     )
-    return m.group(1) if m else raw.strip()
+
+
+def load_persona_config(cfg_path: Path, is_explicit: bool) -> tuple[str, str]:
+    """Load and validate persona config JSON, preserving built-in defaults when default file is absent."""
+    if not cfg_path.exists():
+        if is_explicit:
+            raise ValueError(f"Persona config file not found: {cfg_path}")
+        return DEFAULT_PERSONA, DEFAULT_RESPONSE_LENGTH
+    if not cfg_path.is_file():
+        raise ValueError(f"Persona config path is not a file: {cfg_path}")
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid persona config {cfg_path}: {exc}") from exc
+    if not isinstance(cfg, dict):
+        raise TypeError(
+            f"Invalid persona config {cfg_path}: expected JSON object, got {type(cfg).__name__}"
+        )
+
+    persona = DEFAULT_PERSONA
+    resp_len = DEFAULT_RESPONSE_LENGTH
+    if "persona" in cfg:
+        if not isinstance(cfg["persona"], str):
+            raise TypeError(f"Invalid persona config {cfg_path}: 'persona' must be a string")
+        if cfg["persona"].strip():
+            persona = cfg["persona"]
+    if "response_length" in cfg:
+        if not isinstance(cfg["response_length"], str):
+            raise TypeError(
+                f"Invalid persona config {cfg_path}: 'response_length' must be a string"
+            )
+        if cfg["response_length"].strip():
+            resp_len = cfg["response_length"]
+    return persona, resp_len
 
 
 @contextmanager
@@ -259,6 +319,50 @@ def save_manifest(state_dir: Path, nb: str, manifest: dict) -> None:
     path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def lookup_recorded_fingerprint(
+    key: str,
+    art_id: str,
+    recorded_ids: dict[str, str],
+    recorded_fingerprints: dict[str, str],
+    recorded_fingerprints_by_id: dict[str, str],
+) -> str | None:
+    """Resolve the recorded fingerprint bound to `art_id` (falling back to legacy key map only if IDs match)."""
+    if art_id and art_id in recorded_fingerprints_by_id:
+        return recorded_fingerprints_by_id[art_id]
+    if art_id and recorded_ids.get(key) == art_id:
+        return recorded_fingerprints.get(key)
+    return None
+
+
+def compute_manifest_fingerprint(
+    current_fp: str,
+    recorded_fp: str,
+    recorded_ids: dict[str, str],
+    recorded_fingerprints_by_id: dict[str, str],
+    recorded_fingerprints: dict[str, str],
+    current_artifact_fingerprints: dict[str, str],
+    only_set: set[str],
+    ignore_fingerprint: bool,
+    failures: list[str],
+) -> str:
+    """Persist current_fp only when every kept artifact matches current inputs (no subset/skip/failure)."""
+    if failures or only_set or ignore_fingerprint or not recorded_ids:
+        return recorded_fp
+    for key, art_id in recorded_ids.items():
+        if key not in current_artifact_fingerprints:
+            continue
+        fp = lookup_recorded_fingerprint(
+            key,
+            art_id,
+            recorded_ids,
+            recorded_fingerprints,
+            recorded_fingerprints_by_id,
+        )
+        if fp != current_artifact_fingerprints[key]:
+            return recorded_fp
+    return current_fp
+
+
 def _select_artifact(found: dict[str, dict], key: str, candidate: dict) -> None:
     """Record `candidate` for `key`, ensuring completed/active records take precedence over failed ones."""
     existing = found.get(key)
@@ -271,6 +375,35 @@ def _select_artifact(found: dict[str, dict], key: str, candidate: dict) -> None:
         found[key] = candidate
 
 
+def _classify_report_key(t_label: str, title: str) -> str | None:
+    """Classify a `report` artifact by explicit subtype labels and title prefixes before keywords."""
+    if t_label == "briefing doc":
+        return "briefing-doc"
+    if t_label == "study guide":
+        return "study-guide"
+    if t_label == "blog post":
+        return "blog-post"
+
+    if title.startswith(("comparativo técnico:", "comparison table:")):
+        return "table-report"
+    if title.startswith(("blog:", "na prática:")):
+        return "blog-post"
+
+    if "briefing" in title:
+        return "briefing-doc"
+    if "guia de estudo" in title or "study guide" in title:
+        return "study-guide"
+    if (
+        "comparativo técnico" in title
+        or "tabela" in title
+        or "comparison table" in title
+    ):
+        return "table-report"
+    if "blog" in title or "na prática:" in title or "artigo" in title:
+        return "blog-post"
+    return None
+
+
 def classify_existing(
     artifacts: list[dict],
     recorded_ids: dict[str, str] | None = None,
@@ -280,9 +413,12 @@ def classify_existing(
     Handles NotebookLM's post-generation classification quirks:
     - Completed or active (`in_progress`/`pending`) records take precedence over `failed` records
       regardless of input order; a failed record is retained only when no usable record exists.
-    - Completed quizzes may report `type_id == 'flashcards'` (disambiguated by title or recorded ID).
-    - Reports share `type_id == 'report'` (disambiguated by explicit title/type markers or recorded ID;
-      unrecognized custom reports are NOT blindly mapped to `blog-post`).
+    - Artifacts reported with `type_id == 'flashcards'` are mapped to `quiz` only via a recorded
+      quiz ID or positive subtype evidence (`type == 'Quiz'` or subtype `'quiz'`), never by title
+      alone or unassigned slot fallback.
+    - Reports share `type_id == 'report'` (disambiguated by explicit subtype labels and title
+      prefixes before generic keywords, or recorded ID; unrecognized custom reports are NOT
+      blindly mapped to `blog-post`).
     """
     found: dict[str, dict] = {}
     id_to_key = {art_id: k for k, art_id in (recorded_ids or {}).items() if art_id}
@@ -310,44 +446,17 @@ def classify_existing(
         elif t_id == "quiz":
             _select_artifact(found, "quiz", art)
         elif t_id == "flashcards":
-            # NotebookLM studio_status / artifact list can classify completed quizzes as flashcards
-            if "quiz" in title or "questionário" in title or "teste" in title:
+            subtype = str(art.get("subtype") or art.get("report_subtype") or "").lower()
+            if t_label == "quiz" or subtype == "quiz":
                 _select_artifact(found, "quiz", art)
-            elif (
-                "flashcard" in title
-                or "cartões" in title
-                or "cartoes" in title
-                or "flashcards" not in found
-                or (found["flashcards"].get("status") or "").lower()
-                not in USABLE_STATUSES
-            ):
-                _select_artifact(found, "flashcards", art)
             else:
-                _select_artifact(found, "quiz", art)
+                _select_artifact(found, "flashcards", art)
         elif t_id == "data_table":
             _select_artifact(found, "table-report", art)
         elif t_id == "report":
-            if t_label == "briefing doc" or "briefing" in title:
-                _select_artifact(found, "briefing-doc", art)
-            elif (
-                t_label == "study guide"
-                or "guia de estudo" in title
-                or "study guide" in title
-            ):
-                _select_artifact(found, "study-guide", art)
-            elif (
-                "comparativo técnico" in title
-                or "tabela" in title
-                or "comparison table" in title
-            ):
-                _select_artifact(found, "table-report", art)
-            elif (
-                t_label == "blog post"
-                or "blog" in title
-                or "na prática:" in title
-                or "artigo" in title
-            ):
-                _select_artifact(found, "blog-post", art)
+            report_key = _classify_report_key(t_label, title)
+            if report_key:
+                _select_artifact(found, report_key, art)
     for key, art_id in (recorded_ids or {}).items():
         preferred = next(
             (art for art in artifacts if str(art.get("id") or "") == str(art_id)),
@@ -380,13 +489,91 @@ def is_unsupported_data_table_error(out: dict | str) -> bool:
     return "unconfirmed_write" in text and "invalid argument" in text
 
 
+def is_confirmed_pre_submission_failure(out: dict | str) -> bool:
+    """Return True only when notebooklm CLI v0.8.6 JSON confirms failure occurred before submission.
+
+    In notebooklm-py v0.8.6, unconfirmed generation outcomes emit ``code == "UNCONFIRMED_WRITE"``,
+    ``unconfirmed == True``, ``commit_state == "unknown"`` (or ``"confirmed"``), or
+    ``recovery_action in {"inspect_and_reconcile", "wait"}``. Non-dict outputs and other
+    post-dispatch / timeout errors are treated as unknown and never retried blindly.
+    """
+    if not isinstance(out, dict):
+        return False
+    code = str(out.get("code") or "")
+    commit_state = str(out.get("commit_state") or "").lower()
+    recovery_action = str(out.get("recovery_action") or "").lower()
+    if (
+        out.get("unconfirmed") is True
+        or code == "UNCONFIRMED_WRITE"
+        or commit_state in {"unknown", "confirmed", "rejected"}
+        or recovery_action in {"inspect_and_reconcile", "wait"}
+    ):
+        return False
+    if commit_state == "not_sent":
+        return True
+    return not commit_state and code in PRE_SUBMISSION_ERROR_CODES
+
+
 def extract_created_id(out: dict | str) -> str:
     if isinstance(out, dict):
         return str(out.get("task_id") or out.get("id") or out.get("note_id") or "")
     return ""
 
 
+def _is_pt_br(lang: str) -> bool:
+    return lang.strip().replace("-", "_").lower() == "pt_br"
+
+
 def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
+    pt_br = _is_pt_br(lang)
+    audio_prompt = f"Foque em: {focus}" if pt_br else f"Focus on: {focus}"
+    video_prompt = f"Explique visualmente: {focus}" if pt_br else f"Explain visually: {focus}"
+    infographic_prompt = (
+        f"Visão geral comparativa e arquitetural sobre: {focus}"
+        if pt_br
+        else f"Comparative and architectural overview of: {focus}"
+    )
+    slide_prompt = (
+        f"Apresentação técnica completa sobre: {focus}"
+        if pt_br
+        else f"Complete technical presentation on: {focus}"
+    )
+    briefing_prompt = (
+        f"Responda em português brasileiro (pt-BR). Foque em: {focus}"
+        if pt_br
+        else f"Respond in {lang}. Focus on: {focus}"
+    )
+    study_prompt = (
+        f"Responda em português brasileiro (pt-BR). Foque nos conceitos-chave, arquitetura e prática: {focus}"
+        if pt_br
+        else f"Respond in {lang}. Focus on key concepts, architecture, and practice: {focus}"
+    )
+    blog_prompt = (
+        f"Responda em português brasileiro (pt-BR). Inicie o título com 'Blog:' ou 'Na Prática:'. Artigo técnico sobre: {focus}"
+        if pt_br
+        else f"Respond in {lang}. Start the title with 'Blog:'. Technical article about: {focus}"
+    )
+    flashcards_prompt = (
+        f"Em português brasileiro (pt-BR): conceitos-chave e arquitetura sobre {focus}."
+        if pt_br
+        else f"In {lang}: key concepts and architecture on {focus}."
+    )
+    quiz_prompt = (
+        f"Em português brasileiro (pt-BR): perguntas técnicas e práticas sobre {focus}."
+        if pt_br
+        else f"In {lang}: technical and practical questions about {focus}."
+    )
+    mind_map_prompt = (
+        f"Mapa mental em português brasileiro (pt-BR) cobrindo: {focus}."
+        if pt_br
+        else f"Mind map in {lang} covering: {focus}."
+    )
+    table_report_prompt = (
+        f"Crie uma Tabela de Dados comparativa completa em português brasileiro (pt-BR) estruturada em formato tabular Markdown (inicie o título com 'Comparativo Técnico:') sobre {focus}, incluindo colunas para Componente/Critério, Funcionalidades, Performance/Latência, UX, Vantagens e Limitações."
+        if pt_br
+        else f"Create a complete comparative Data Table in {lang} structured in Markdown table format (start the title with 'Comparativo Técnico:') about {focus}, including columns for Component/Criterion, Features, Performance/Latency, UX, Pros, and Cons."
+    )
+
     return [
         (
             "audio",
@@ -401,7 +588,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "default",
                 "--language",
                 lang,
-                f"Foque em: {focus}",
+                audio_prompt,
                 "--json",
             ],
         ),
@@ -418,7 +605,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "auto",
                 "--language",
                 lang,
-                f"Explique visualmente: {focus}",
+                video_prompt,
                 "--json",
             ],
         ),
@@ -435,7 +622,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "detailed",
                 "--language",
                 lang,
-                f"Visão geral comparativa e arquitetural sobre: {focus}",
+                infographic_prompt,
                 "--json",
             ],
         ),
@@ -452,7 +639,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "default",
                 "--language",
                 lang,
-                f"Apresentação técnica completa sobre: {focus}",
+                slide_prompt,
                 "--json",
             ],
         ),
@@ -468,7 +655,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "--language",
                 lang,
                 "--append",
-                f"Responda em português brasileiro (pt-BR). Foque em: {focus}",
+                briefing_prompt,
                 "--json",
             ],
         ),
@@ -484,7 +671,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "--language",
                 lang,
                 "--append",
-                f"Responda em português brasileiro (pt-BR). Foque nos conceitos-chave, arquitetura e prática: {focus}",
+                study_prompt,
                 "--json",
             ],
         ),
@@ -500,7 +687,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "--language",
                 lang,
                 "--append",
-                f"Responda em português brasileiro (pt-BR). Inicie o título com 'Blog:' ou 'Na Prática:'. Artigo técnico sobre: {focus}",
+                blog_prompt,
                 "--json",
             ],
         ),
@@ -515,7 +702,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "medium",
                 "--quantity",
                 "standard",
-                f"Em português brasileiro (pt-BR): conceitos-chave e arquitetura sobre {focus}.",
+                flashcards_prompt,
                 "--json",
             ],
         ),
@@ -530,7 +717,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "medium",
                 "--quantity",
                 "more",
-                f"Em português brasileiro (pt-BR): perguntas técnicas e práticas sobre {focus}.",
+                quiz_prompt,
                 "--json",
             ],
         ),
@@ -544,7 +731,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "--language",
                 lang,
                 "--instructions",
-                f"Mapa mental em português brasileiro (pt-BR) cobrindo: {focus}.",
+                mind_map_prompt,
                 "--json",
             ],
         ),
@@ -559,7 +746,7 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
                 "custom",
                 "--language",
                 lang,
-                f"Crie uma Tabela de Dados comparativa completa em português brasileiro (pt-BR) estruturada em formato tabular Markdown (inicie o título com 'Comparativo Técnico:') sobre {focus}, incluindo colunas para Componente/Critério, Funcionalidades, Performance/Latência, UX, Vantagens e Limitações.",
+                table_report_prompt,
                 "--json",
             ],
         ),
@@ -567,6 +754,11 @@ def build_specs(nb: str, focus: str, lang: str) -> list[tuple[str, list[str]]]:
 
 
 def build_native_table_spec(nb: str, focus: str, lang: str) -> list[str]:
+    prompt = (
+        f"Tabela comparativa sobre {focus}"
+        if _is_pt_br(lang)
+        else f"Comparison table about {focus}"
+    )
     return [
         "generate",
         "data-table",
@@ -574,7 +766,7 @@ def build_native_table_spec(nb: str, focus: str, lang: str) -> list[str]:
         nb,
         "--language",
         lang,
-        f"Tabela comparativa sobre {focus}",
+        prompt,
         "--json",
     ]
 
@@ -585,8 +777,8 @@ def main() -> int:
     parser.add_argument("-f", "--focus", required=True, help="1-2 sentence topic focus (in pt-BR)")
     parser.add_argument(
         "--persona-config",
-        default="persona_config.json",
-        help="Path to persona_config.json",
+        default=None,
+        help=f"Path to persona_config.json (default: ./{DEFAULT_PERSONA_CONFIG} if present)",
     )
     parser.add_argument("--lang", default="pt_BR", help="Output language code (default: pt_BR)")
     parser.add_argument(
@@ -633,7 +825,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    nb = extract_notebook_id(args.notebook)
+    try:
+        nb = extract_notebook_id(args.notebook)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     focus = args.focus.strip()
     lang = args.lang
 
@@ -648,17 +845,17 @@ def main() -> int:
         )
         return 2
 
+    # 1. Load and validate persona configuration before touching lock/manifest or CLI
+    is_explicit_cfg = args.persona_config is not None
+    cfg_path = Path(args.persona_config if is_explicit_cfg else DEFAULT_PERSONA_CONFIG)
+    try:
+        persona, resp_len = load_persona_config(cfg_path, is_explicit=is_explicit_cfg)
+    except (ValueError, TypeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     specs = build_specs(nb, focus, lang)
     target_keys = [k for k, _ in specs if not only_set or k in only_set]
-
-    # 1. Load persona_config.json if available
-    persona = DEFAULT_PERSONA
-    resp_len = DEFAULT_RESPONSE_LENGTH
-    cfg_path = Path(args.persona_config)
-    if cfg_path.is_file():
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        persona = cfg.get("persona") or persona
-        resp_len = cfg.get("response_length") or resp_len
 
     cli = PacedCLI(delay=args.delay, dry_run=args.dry_run)
     failures: list[str] = []
@@ -705,8 +902,15 @@ def main() -> int:
         recorded_fp = manifest.get("fingerprint")
         if not isinstance(recorded_fp, str):
             recorded_fp = ""
+        raw_recorded_ids = manifest.get("artifacts", {})
         recorded_ids: dict[str, str] = (
-            manifest.get("artifacts", {}) if isinstance(manifest.get("artifacts"), dict) else {}
+            {
+                key: value
+                for key, value in raw_recorded_ids.items()
+                if isinstance(key, str) and isinstance(value, str) and value
+            }
+            if isinstance(raw_recorded_ids, dict)
+            else {}
         )
         raw_artifact_fingerprints = manifest.get("artifact_fingerprints", {})
         recorded_fingerprints: dict[str, str] = (
@@ -718,6 +922,48 @@ def main() -> int:
             if isinstance(raw_artifact_fingerprints, dict)
             else {}
         )
+        raw_fingerprints_by_id = manifest.get("artifact_fingerprints_by_id", {})
+        recorded_fingerprints_by_id: dict[str, str] = (
+            {
+                art_id: value
+                for art_id, value in raw_fingerprints_by_id.items()
+                if isinstance(art_id, str) and isinstance(value, str)
+            }
+            if isinstance(raw_fingerprints_by_id, dict)
+            else {}
+        )
+        for key, art_id in recorded_ids.items():
+            if art_id not in recorded_fingerprints_by_id and key in recorded_fingerprints:
+                recorded_fingerprints_by_id[art_id] = recorded_fingerprints[key]
+
+        def persist_manifest(final_failures: list[str] | None = None) -> None:
+            if args.dry_run:
+                return
+            manifest_fp = compute_manifest_fingerprint(
+                current_fp=current_fp,
+                recorded_fp=recorded_fp,
+                recorded_ids=recorded_ids,
+                recorded_fingerprints_by_id=recorded_fingerprints_by_id,
+                recorded_fingerprints=recorded_fingerprints,
+                current_artifact_fingerprints=current_artifact_fingerprints,
+                only_set=only_set,
+                ignore_fingerprint=args.ignore_fingerprint,
+                failures=failures if final_failures is None else final_failures,
+            )
+            save_manifest(
+                state_dir,
+                nb,
+                {
+                    "notebook_id": nb,
+                    "fingerprint": manifest_fp,
+                    "focus": focus,
+                    "lang": lang,
+                    "artifacts": recorded_ids,
+                    "artifact_fingerprints": recorded_fingerprints,
+                    "artifact_fingerprints_by_id": recorded_fingerprints_by_id,
+                },
+            )
+
         fingerprint_changed = bool(
             recorded_fp and recorded_fp != current_fp and not args.ignore_fingerprint
         )
@@ -749,6 +995,76 @@ def main() -> int:
         fingerprint_candidates: dict[str, str] = {}
         generated_keys: set[str] = set()
         generated_ids_by_key: dict[str, str] = {}
+        retried_ids_by_key: dict[str, str] = {}
+
+        def sync_audio_wait_from_inventory() -> None:
+            nonlocal dispatched_audio_id, audio_wait_required
+            if not wants_video:
+                return
+            current_audio = existing_map.get("audio")
+            if current_audio and str(current_audio.get("status") or "").lower() in (
+                "in_progress",
+                "pending",
+            ):
+                dispatched_audio_id = str(current_audio.get("id") or "") or None
+                audio_wait_required = True
+            else:
+                dispatched_audio_id = None
+                audio_wait_required = False
+
+        def record_accepted_generation(key: str, art_id: str) -> None:
+            generated_keys.add(key)
+            if art_id:
+                generated_ids_by_key[key] = art_id
+                recorded_ids[key] = art_id
+                art_fp = current_artifact_fingerprints[key]
+                recorded_fingerprints[key] = art_fp
+                recorded_fingerprints_by_id[art_id] = art_fp
+                persist_manifest()
+
+        def check_listing_after_unconfirmed(
+            key: str,
+            out: dict | str,
+            pre_dispatch_ids: set[str],
+        ) -> tuple[bool, dict | None]:
+            nonlocal existing_list, existing_map, dispatched_audio_id, audio_wait_required
+            ok_check, refreshed_list = fetch_artifacts(cli, nb)
+            if not ok_check:
+                return False, None
+            existing_list = refreshed_list
+            existing_map = classify_existing(existing_list, recorded_ids=recorded_ids)
+            task_id = extract_created_id(out)
+            recovered: dict | None = None
+            if task_id:
+                recovered = next(
+                    (
+                        art
+                        for art in refreshed_list
+                        if str(art.get("id") or "") == task_id
+                    ),
+                    None,
+                )
+            if recovered is None:
+                new_rows = [
+                    art
+                    for art in refreshed_list
+                    if str(art.get("id") or "") not in pre_dispatch_ids
+                ]
+                recovered = classify_existing(new_rows, recorded_ids=recorded_ids).get(key)
+            if recovered is not None:
+                rec_id = str(recovered.get("id") or "")
+                record_accepted_generation(key, rec_id)
+                if key == "audio" and wants_video:
+                    rec_status = str(recovered.get("status") or "").lower()
+                    if rec_status in ("in_progress", "pending"):
+                        dispatched_audio_id = rec_id or None
+                        audio_wait_required = True
+                    else:
+                        sync_audio_wait_from_inventory()
+                return True, recovered
+            if key == "audio" and wants_video:
+                sync_audio_wait_from_inventory()
+            return True, None
 
         for key, cmd_args in specs:
             if only_set and key not in only_set:
@@ -756,12 +1072,27 @@ def main() -> int:
 
             prev = existing_map.get(key)
             current_artifact_fp = current_artifact_fingerprints[key]
-            prev_fingerprint = recorded_fingerprints.get(key)
+            prev_id = str(prev.get("id") or "") if prev else ""
+            prev_fingerprint = lookup_recorded_fingerprint(
+                key,
+                prev_id,
+                recorded_ids,
+                recorded_fingerprints,
+                recorded_fingerprints_by_id,
+            )
+            expected_id = recorded_ids.get(key)
             artifact_stale = bool(
                 prev
-                and prev_fingerprint
-                and prev_fingerprint != current_artifact_fp
                 and not args.ignore_fingerprint
+                and (
+                    (prev_fingerprint and prev_fingerprint != current_artifact_fp)
+                    or (prev_fingerprint is None and recorded_fp and recorded_fp != current_fp)
+                    or (
+                        expected_id
+                        and prev_id != expected_id
+                        and prev_fingerprint != current_artifact_fp
+                    )
+                )
             )
             if artifact_stale:
                 print(f"  [STALE] {key}: recorded inputs differ; regenerating...")
@@ -772,6 +1103,11 @@ def main() -> int:
                     print(f"  [SKIP] {key}: already {status} (id={art_id})")
                     if art_id:
                         recorded_ids[key] = art_id
+                        if prev_fingerprint is not None:
+                            recorded_fingerprints[key] = prev_fingerprint
+                            recorded_fingerprints_by_id[art_id] = prev_fingerprint
+                        else:
+                            recorded_fingerprints.pop(key, None)
                     if key == "audio" and status in ("in_progress", "pending") and wants_video:
                         dispatched_audio_id = art_id or None
                         audio_wait_required = True
@@ -797,11 +1133,13 @@ def main() -> int:
                     rc_retry, retry_out = cli.run(["artifact", "retry", art_id, "-n", nb, "--json"])
                     if rc_retry == 0:
                         recorded_ids[key] = art_id
+                        retried_ids_by_key[key] = art_id
                         if (
                             prev_fingerprint == current_artifact_fp
                             and not args.ignore_fingerprint
                         ):
                             fingerprint_candidates[key] = art_id
+                        persist_manifest()
                         if key == "audio" and wants_video:
                             dispatched_audio_id = art_id
                             audio_wait_required = True
@@ -844,16 +1182,26 @@ def main() -> int:
             if key == "table-report" and args.try_native_table:
                 # Comment 10: Only fall back to custom report on the unsupported-operation error
                 assert native_table_command is not None
+                pre_dt_ids = {str(art.get("id") or "") for art in existing_list if art.get("id")}
                 rc_dt, dt_out = cli.run(native_table_command)
                 if rc_dt == 0:
-                    generated_keys.add(key)
                     created_id = extract_created_id(dt_out)
-                    if created_id:
-                        generated_ids_by_key[key] = created_id
-                        recorded_ids[key] = created_id
+                    record_accepted_generation(key, created_id)
                     print("  [OK] table-report (native data-table)")
                     continue
                 if not is_unsupported_data_table_error(dt_out):
+                    if not args.dry_run and not is_confirmed_pre_submission_failure(dt_out):
+                        ok_check, recovered = check_listing_after_unconfirmed(
+                            key, dt_out, pre_dt_ids
+                        )
+                        if not ok_check:
+                            return 1
+                        if recovered is not None:
+                            rec_status = str(recovered.get("status") or "").lower()
+                            rec_id = str(recovered.get("id") or "")
+                            if rec_status in USABLE_STATUSES:
+                                print(f"  [OK] {key}: recovered from listing (id={rec_id})")
+                            continue
                     print(
                         f"  [ERR({rc_dt})] table-report (native data-table): {dt_out}",
                         file=sys.stderr,
@@ -883,34 +1231,76 @@ def main() -> int:
                     "--timeout",
                     str(args.audio_wait_timeout),
                 ]
+            pre_dispatch_ids = {
+                str(art.get("id") or "") for art in existing_list if art.get("id")
+            }
             rc, out = cli.run(dispatch_args)
+            recovered_from_listing: dict | None = None
             if rc != 0 and not args.dry_run:
                 if wait_inline:
-                    # A timed-out --wait may leave a live server task; don't start duplicate audio.
+                    # A timed-out --wait or failed call may leave a live server task; inspect listing.
                     print(
                         f"  [WARN] {key} generation/wait failed (rc={rc}: {out}); "
-                        "not dispatching a second audio task; checking final status...",
+                        "not dispatching a second audio task; checking artifact listing...",
                         file=sys.stderr,
                     )
-                else:
-                    # Comment 9: Bounded retry on immediate generation failure (paced by PacedCLI)
+                    ok_check, recovered_from_listing = check_listing_after_unconfirmed(
+                        key, out, pre_dispatch_ids
+                    )
+                    if not ok_check:
+                        return 1
+                elif is_confirmed_pre_submission_failure(out):
+                    # Comment 9: Bounded retry only when confirmed before submission (paced by PacedCLI)
                     print(
-                        f"  [WARN] {key} generation failed (rc={rc}: {out}); retrying once...",
+                        f"  [WARN] {key} confirmed pre-submission failure (rc={rc}: {out}); "
+                        "retrying once...",
                         file=sys.stderr,
                     )
                     rc, out = cli.run(dispatch_args)
+                    if rc != 0 and not is_confirmed_pre_submission_failure(out):
+                        print(
+                            f"  [WARN] {key} retry returned unconfirmed/unknown outcome "
+                            f"(rc={rc}: {out}); checking artifact listing...",
+                            file=sys.stderr,
+                        )
+                        ok_check, recovered_from_listing = check_listing_after_unconfirmed(
+                            key, out, pre_dispatch_ids
+                        )
+                        if not ok_check:
+                            return 1
+                else:
+                    print(
+                        f"  [WARN] {key} generation outcome unconfirmed/unknown "
+                        f"(rc={rc}: {out}); not resending; checking artifact listing...",
+                        file=sys.stderr,
+                    )
+                    ok_check, recovered_from_listing = check_listing_after_unconfirmed(
+                        key, out, pre_dispatch_ids
+                    )
+                    if not ok_check:
+                        return 1
 
             if rc == 0:
                 created_id = extract_created_id(out)
-                generated_keys.add(key)
-                if created_id:
-                    generated_ids_by_key[key] = created_id
-                    recorded_ids[key] = created_id
+                record_accepted_generation(key, created_id)
                 if key == "audio" and wants_video:
                     dispatched_audio_id = created_id or None
                     audio_wait_required = not wait_inline
                 print(f"  [OK] {key}: {out if isinstance(out, dict) else str(out)[:120]}")
+            elif recovered_from_listing is not None:
+                rec_id = str(recovered_from_listing.get("id") or "")
+                rec_status = str(recovered_from_listing.get("status") or "").lower()
+                if rec_status in USABLE_STATUSES:
+                    print(f"  [OK] {key}: recovered from listing (id={rec_id})")
+                else:
+                    print(
+                        f"  [WARN] {key}: listing shows {rec_status or 'non-usable'} "
+                        f"artifact {rec_id}; deferring to final retry...",
+                        file=sys.stderr,
+                    )
             else:
+                if key == "audio" and wants_video:
+                    sync_audio_wait_from_inventory()
                 print(
                     f"  [ERR({rc})] {key}: {out if isinstance(out, dict) else str(out)[:120]}",
                     file=sys.stderr,
@@ -925,9 +1315,15 @@ def main() -> int:
 
         final_map = classify_existing(final_artifacts, recorded_ids=recorded_ids)
         generated_artifacts = find_generated_artifacts(final_artifacts, generated_ids_by_key)
+        retried_artifacts = find_generated_artifacts(final_artifacts, retried_ids_by_key)
         retried_in_final = False
         for key in target_keys:
-            art = generated_artifacts.get(key) if key in generated_keys else final_map.get(key)
+            if key in generated_keys:
+                art = generated_artifacts.get(key)
+            elif key in retried_ids_by_key:
+                art = retried_artifacts.get(key)
+            else:
+                art = final_map.get(key)
             if art and (art.get("status") or "").lower() == "failed" and art.get("id"):
                 art_id = str(art["id"])
                 print(f"  [FINAL-RETRY] {key}: retrying newly failed artifact {art_id}...")
@@ -943,7 +1339,14 @@ def main() -> int:
                 elif (
                     not args.ignore_fingerprint
                     and art_id
-                    and recorded_fingerprints.get(key) == current_artifact_fingerprints[key]
+                    and lookup_recorded_fingerprint(
+                        key,
+                        art_id,
+                        recorded_ids,
+                        recorded_fingerprints,
+                        recorded_fingerprints_by_id,
+                    )
+                    == current_artifact_fingerprints[key]
                 ):
                     fingerprint_candidates[key] = art_id
 
@@ -953,16 +1356,27 @@ def main() -> int:
                 return 1
             final_map = classify_existing(final_artifacts, recorded_ids=recorded_ids)
             generated_artifacts = find_generated_artifacts(final_artifacts, generated_ids_by_key)
+            retried_artifacts = find_generated_artifacts(final_artifacts, retried_ids_by_key)
 
         for key in target_keys:
-            art = generated_artifacts.get(key) if key in generated_keys else final_map.get(key)
+            if key in generated_keys:
+                art = generated_artifacts.get(key)
+            elif key in retried_ids_by_key:
+                art = retried_artifacts.get(key)
+            else:
+                art = final_map.get(key)
             status = str(art.get("status") or "").lower() if art else ""
             art_id = str(art.get("id") or "") if art else ""
             if art and art_id and status in USABLE_STATUSES:
                 recorded_ids[key] = art_id
                 if key in generated_keys or fingerprint_candidates.get(key) == art_id:
                     recorded_fingerprints[key] = current_artifact_fingerprints[key]
+                    recorded_fingerprints_by_id[art_id] = current_artifact_fingerprints[key]
                     failures = [failure for failure in failures if failure != key]
+                elif art_id in recorded_fingerprints_by_id:
+                    recorded_fingerprints[key] = recorded_fingerprints_by_id[art_id]
+                else:
+                    recorded_fingerprints.pop(key, None)
             if (
                 not args.dry_run
                 and (not art or status not in USABLE_STATUSES)
@@ -970,24 +1384,25 @@ def main() -> int:
             ):
                 failures.append(key)
 
-        if not args.dry_run:
-            save_manifest(
-                state_dir,
-                nb,
-                {
-                    "notebook_id": nb,
-                    "fingerprint": current_fp,
-                    "focus": focus,
-                    "lang": lang,
-                    "artifacts": recorded_ids,
-                    "artifact_fingerprints": recorded_fingerprints,
-                },
-            )
+        persist_manifest(final_failures=failures)
 
+        manifest_fp = compute_manifest_fingerprint(
+            current_fp=current_fp,
+            recorded_fp=recorded_fp,
+            recorded_ids=recorded_ids,
+            recorded_fingerprints_by_id=recorded_fingerprints_by_id,
+            recorded_fingerprints=recorded_fingerprints,
+            current_artifact_fingerprints=current_artifact_fingerprints,
+            only_set=only_set,
+            ignore_fingerprint=args.ignore_fingerprint,
+            failures=failures,
+        )
         summary_payload = {
             "notebook_id": nb,
             "persona_status": "planned" if args.dry_run else "applied",
-            "fingerprint": current_fp,
+            "response_length": resp_len,
+            "persona": persona,
+            "fingerprint": manifest_fp,
             "count": len(final_artifacts),
             "failures": failures,
             "artifacts": final_artifacts,
