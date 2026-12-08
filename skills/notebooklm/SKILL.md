@@ -1,9 +1,9 @@
 ---
 name: notebooklm
-description: Install, authenticate, troubleshoot, and operate Gemini Notebook through the notebooklm-py CLI or typed async Python API. Use for notebook and source management, grounded chat and research, and artifact generation or download when the user mentions Gemini Notebook, notebooklm-py, the notebooklm CLI, or its Python API. Do not use for the generic Gemini API or unrelated content creation.
+description: Install, authenticate, troubleshoot, and operate Google NotebookLM (Gemini Notebook) through the notebooklm-py CLI or typed async Python API. Use for notebook and source management (URLs, YouTube, PDFs, files), grounded chat and research, or generating and downloading podcasts/audio overviews, videos, slide decks, quizzes, flashcards, infographics, reports, mind maps, and data tables when the user mentions NotebookLM, Gemini Notebook, notebooklm-py, the notebooklm CLI, or its Python API. For building a full topic notebook from scratch use notebooklm-create; for configuring and running the full Studio suite on an existing notebook use notebooklm-studio. Do not use for the generic Gemini API or unrelated content creation.
 ---
 <!-- notebooklm-py v0.8.6 -->
-# Gemini Notebook Automation
+# NotebookLM (Gemini Notebook) Automation
 
 Use the `notebooklm` CLI for agent workflows. Prefer `--json` and explicit IDs so every
 operation is inspectable and safe under concurrency. Use the typed async Python API only when the
@@ -17,12 +17,19 @@ separate environment unless requested:
 
 ```bash
 pip install "notebooklm-py[browser]"
+playwright install chromium
+# Linux only: also run
+playwright install-deps chromium
+
 pip install "notebooklm-py[cookies]"  # optional browser-cookie extraction
 ```
 
 If system `pip` reports `externally-managed-environment`, do not use `--break-system-packages`.
 For CLI-only use, offer `uv tool install "notebooklm-py[browser]"` or the equivalent `pipx`
-command; for application code, use the user's active project environment.
+command; for application code, use the user's active project environment. Whenever interactive
+browser login (`notebooklm login` or `--master-token` OAuth capture) will run in that environment,
+install the `[browser]` extra and run `playwright install chromium` (plus
+`playwright install-deps chromium` on Linux) inside the same environment.
 
 For unattended or headless work, prefer durable profile-backed master-token auth over a copied
 cookie snapshot. Install `pip install "notebooklm-py[headless]"`; the one-time automatic OAuth
@@ -103,20 +110,34 @@ it in a secret store and as `0600` on disk, and explicitly revoke it if exposed.
    both kinds return a finished result with no task ID or separate `artifact wait` step.
 2. Pass `-n/--notebook <id>` on every notebook-scoped command in automation or concurrent work.
    Do not rely on `notebooklm use`. For every concurrent run, also set a unique
-   `NOTEBOOKLM_PROFILE=agent-<id>` so context and profile writes are isolated. A new profile has no
-   credentials: put a `master_token.json` copy in that profile and mint its storage before use.
-   Never share one writable `storage_state.json` across agents.
-3. After adding sources, retain every `.source.id`, then run `source wait` for each before chat or
-   generation. The add envelope has no status. Require wait exit 0 and `status == "ready"`; let the
-   waiter handle media-specific transient `error` rows.
+   `NOTEBOOKLM_PROFILE=agent-<id>` so context and profile writes are isolated. Because
+   `master_token.json` is a durable full-account credential, only copy it into isolated profiles for
+   workers inside the same trust boundary (ideally using a dedicated account) and mint their
+   storage before use; never pass `master_token.json` to untrusted or lower-trust workers (use
+   short-lived scoped credentials or withhold account access instead), and never share one writable
+   `storage_state.json` across agents. Profile isolation separates local state only—serialize
+   audio and video generation jobs per project/account so overlapping jobs do not hit remote rate
+   limits.
+3. Before uploading a local file with `source add`, verify its size is `<= 200 MB`; larger files
+   can succeed on upload yet stall indefinitely in `processing` and time out (split, extract text,
+   or convert oversized files first). Add sources sequentially—one at a time in the intended
+   citation order—retaining each `.source.id` before adding the next, because parallel adds to the
+   same notebook can fail or alter citation precedence. After adding sources, run
+   `source wait "<source_id>" -n "<notebook_id>" --json` for each before chat or generation (the add
+   envelope has no status). Require wait exit 0 and `.status == "ready"`; let the waiter handle
+   media-specific transient `error` rows.
 4. After an asynchronous generator returns a task/artifact ID, pass it positionally to
-   `artifact wait` with `-n <notebook_id>`. Download that exact artifact with
-   `-a <artifact_id> -n <notebook_id>`; never select the latest visible artifact. Mind-map generation
-   returns its completed result directly and does not need `artifact wait`.
+   `artifact wait` with `-n <notebook_id> --json` and require exit 0 and `.status == "completed"`.
+   Download that exact artifact with `-a <artifact_id> -n <notebook_id>`; never select the latest
+   visible artifact. Mind-map generation returns its completed result directly and does not need
+   `artifact wait`.
 5. For overlapping research runs, always pass `--run-id <research_run_id>`.
 6. Use a host's background facility only when it actually exists. Keep wait and dependent download
    commands in one sequential job, and download only after the wait exits 0. Otherwise run in the
    foreground or return exact ID-pinned commands to the user.
+7. Never interpolate untrusted or user-controlled values (`<input>`, `<url>`, `<path>`, queries,
+   titles, or IDs) unquoted into shell commands. Pass arguments as an array without a shell when
+   invoking from code, or shell-quote every substituted value in Bash.
 
 ## Authorization Boundaries
 
@@ -164,13 +185,13 @@ Common operations:
 |---|---|
 | Check compute usage | `notebooklm usage --json`; `notebooklm usage --categories` for category availability and estimated costs |
 | List or create notebooks | `notebooklm list --json`; `notebooklm create "Title" --json` |
-| Add and wait for a source | `notebooklm source add <input> -n <nb> --json`; `notebooklm source wait <src> -n <nb>` |
-| URL recovery | `notebooklm source add <url> --fallback-fetch` |
-| Chat | `notebooklm ask "question" -n <nb> --json` |
-| Research | `notebooklm source add-research "query" -n <nb> --mode fast --json` (`deep` is also supported) |
-| List or wait for artifacts | `notebooklm artifact list -n <nb> --json`; `notebooklm artifact wait <id> -n <nb>` |
-| Generate | `notebooklm generate <type> ... -n <nb> --json` |
-| Download | `notebooklm download <type> <path> -n <nb> -a <artifact>` |
+| Add and wait for a source | `notebooklm source add "<input>" -n "<nb>" --json`; `notebooklm source wait "<src>" -n "<nb>" --json` |
+| URL recovery | `notebooklm source add "<url>" -n "<nb>" --fallback-fetch --json` |
+| Chat | `notebooklm ask "question" -n "<nb>" --json` |
+| Research | `notebooklm source add-research "query" -n "<nb>" --mode fast --json` (`deep` is also supported) |
+| List or wait for artifacts | `notebooklm artifact list -n "<nb>" --json`; `notebooklm artifact wait "<id>" -n "<nb>" --json` |
+| Generate | `notebooklm generate <type> ... -n "<nb>" --json` |
+| Download | `notebooklm download <type> "<path>" -n "<nb>" -a "<artifact>"` |
 
 For the full surface, consult the installed command help or, when available, the
 [CLI reference](https://github.com/teng-lin/notebooklm-py/blob/main/docs/cli-reference.md).
@@ -184,17 +205,26 @@ Keep `{notebook_id}`, every `{source_id}`, and `{artifact_id}` from JSON output:
 An explicit request for this completed workflow authorizes its normal prerequisite waits, requested
 generation, and requested output file. Confirm only work not already authorized by that request.
 
+Always pass arguments via an array (no shell) or shell-quote every substituted `{notebook_id}`,
+`{source_id}`, `{artifact_id}`, `<input>`, and `<path>` value:
+
 1. `notebooklm create "Research: topic" --json`
-2. `notebooklm source add <input> -n {notebook_id} --json` for each input.
+2. Verify any local input file is `<= 200 MB`, then add sources sequentially one at a time in the
+   intended citation order:
+   `notebooklm source add "<input>" -n "{notebook_id}" --json` (retaining each `.source.id` before
+   adding the next).
 3. Once the foreground wait is authorized, run
-   `notebooklm source wait {source_id} -n {notebook_id} --timeout 600` for every captured source.
-4. Once generation is authorized, generate the requested type. For audio:
-   `notebooklm generate audio "instructions" -n {notebook_id} -s {source_id} --json`.
+   `notebooklm source wait "{source_id}" -n "{notebook_id}" --timeout 600 --json` for every
+   captured source and confirm exit 0 with `.status == "ready"`.
+4. Once generation is authorized, generate the requested type (serializing audio/video jobs per
+   project/account). For audio:
+   `notebooklm generate audio "instructions" -n "{notebook_id}" -s "{source_id}" --json`.
    Repeat `-s` for each selected source and capture `.task_id` as `{artifact_id}`.
 5. Once the foreground wait is authorized, run
-   `notebooklm artifact wait {artifact_id} -n {notebook_id} --timeout 1200`.
+   `notebooklm artifact wait "{artifact_id}" -n "{notebook_id}" --timeout 1200 --json` and
+   confirm exit 0 with `.status == "completed"`.
 6. Once the output write is authorized, run
-   `notebooklm download audio ./podcast.m4a -a {artifact_id} -n {notebook_id}`.
+   `notebooklm download audio ./podcast.m4a -a "{artifact_id}" -n "{notebook_id}"`.
 
 For analysis without generation, replace steps 4-6 with an ID-pinned chat command only after every
 source is ready:
