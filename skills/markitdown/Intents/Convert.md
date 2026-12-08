@@ -21,7 +21,8 @@ A single local file, HTTP/HTTPS URL, or stdin stream converted into clean Markdo
 
 ## Safety gates
 
-- **Overwrite protection.** If the target `-o <path>` already exists on disk, `Tools/Markitdown.ts convert` exits 3 unless `--overwrite` is explicitly passed after user confirmation.
+- **Overwrite and symlink protection.** If the target `-o <path>` already exists on disk, `Tools/Markitdown.ts convert` exits 3 unless `--overwrite` is explicitly passed after user confirmation; symlink destinations are always refused.
+- **Credential and endpoint safety.** URLs with embedded credentials (`user:pass@host`) or cloud metadata hosts are rejected (exit 2), and `--docintel` requires an `https://` endpoint before forwarding `AZURE_DOCUMENT_INTELLIGENCE_KEY`.
 - **Image-only or encrypted PDFs.** When `.pdf` conversion returns empty text, surface the warning and ask before routing to Azure Document Intelligence (`--docintel`) or OCR.
 
 ## Tool contract
@@ -60,7 +61,7 @@ bun skills/markitdown/Tools/Markitdown.ts convert \
 ## Output format
 
 - **Inline (`<= 200` lines, no `-o`):** return the Markdown directly, plus any warnings from conversion.
-- **Saved (`-o` or `> 200` lines):** write to `<stem>.md` (or the requested `-o` path) and report path, line count, character count, and any warnings.
+- **Large or saved (`-o` or `> 200` lines):** save to `-o <path>` (or `<stem>.md` when the agent routes a large conversion on the user's behalf) and report path, line count, character count, and any warnings; without `-o`, the CLI prints stdout with a stderr inline-limit notice.
 
 ## Examples
 

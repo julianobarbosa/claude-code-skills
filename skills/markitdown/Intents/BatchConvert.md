@@ -4,9 +4,9 @@ A directory of documents converted to Markdown with bounded parallelism, preserv
 
 ## Ideal State
 
-- Every matching file in the target directory (including filenames with spaces and nested directories when recursive) is converted through `Tools/Markitdown.ts batch` without path collisions.
-- A summary reports exact counts (`total`, `converted`, `skipped`, `failed`), the output directory path, and the specific error for every failed file.
-- Existing `.md` outputs are preserved unless `--overwrite` was explicitly requested, and a dry-run preview is available before writing files.
+- Every matching file in the target directory (including filenames with spaces, nested non-dot subdirectories when recursive, and same-basename files like `report.pdf` + `report.docx`) is converted concurrently through `Tools/Markitdown.ts batch` without path collisions.
+- A summary reports exact counts (`total`, `converted`, `skipped`, `failed`), the output directory path, and the specific error for every failed file or unreadable directory.
+- Existing `.md` outputs are preserved unless `--overwrite` was explicitly requested, and a `--dry-run` preview prints planned source → destination mappings before writing files.
 
 ## Anti-criteria
 
