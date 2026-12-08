@@ -734,6 +734,80 @@ class RunnerFlowTests(unittest.TestCase):
             vid_idx = next(i for i, c in enumerate(calls) if c[:2] == ["generate", "video"])
             self.assertLess(wait_idx, vid_idx)
 
+    def test_video_only_waits_for_pending_audio_even_when_completed_audio_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            calls: list[list[str]] = []
+
+            def fake_run(_self, args: list[str]) -> tuple[int, dict | str]:
+                calls.append(args)
+                if args[:1] == ["use"] or args[:1] == ["configure"]:
+                    return 0, {}
+                if args[:2] == ["source", "list"]:
+                    return 0, {"sources": [{"id": "s1", "title": "S1"}]}
+                if args[:2] == ["artifact", "list"]:
+                    if any(c[:2] == ["generate", "video"] for c in calls):
+                        return 0, {
+                            "artifacts": [
+                                _make_artifact("aud-done", "audio", "completed", "Done Audio"),
+                                _make_artifact("aud-pend", "audio", "pending", "Pending Audio"),
+                                _make_artifact("vid-1", "video", "completed", "Video"),
+                            ]
+                        }
+                    return 0, {
+                        "artifacts": [
+                            _make_artifact("aud-done", "audio", "completed", "Done Audio"),
+                            _make_artifact("aud-pend", "audio", "pending", "Pending Audio"),
+                        ]
+                    }
+                if args[:2] == ["artifact", "wait"]:
+                    return 0, {"status": "completed"}
+                if args[:2] == ["generate", "video"]:
+                    return 0, {"task_id": "vid-1"}
+                raise AssertionError(f"Unexpected call: {args}")
+
+            rc, _, _ = self._run_main_with_fake_cli(
+                ["-n", VALID_UUID, "-f", "focus", "--only", "video", "--delay", "0"],
+                fake_run,
+                state_dir,
+            )
+            self.assertEqual(rc, 0)
+            wait_idx = next(i for i, c in enumerate(calls) if c[:3] == ["artifact", "wait", "aud-pend"])
+            vid_idx = next(i for i, c in enumerate(calls) if c[:2] == ["generate", "video"])
+            self.assertLess(wait_idx, vid_idx)
+
+    def test_final_pass_skips_video_retry_after_audio_wait_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            calls: list[list[str]] = []
+
+            def fake_run(_self, args: list[str]) -> tuple[int, dict | str]:
+                calls.append(args)
+                if args[:1] == ["use"] or args[:1] == ["configure"]:
+                    return 0, {}
+                if args[:2] == ["source", "list"]:
+                    return 0, {"sources": [{"id": "s1", "title": "S1"}]}
+                if args[:2] == ["artifact", "list"]:
+                    return 0, {
+                        "artifacts": [
+                            _make_artifact("aud-pend", "audio", "in_progress", "Audio"),
+                            _make_artifact("vid-failed", "video", "failed", "Failed Video"),
+                        ]
+                    }
+                if args[:2] == ["artifact", "wait"]:
+                    return 1, {"error": True, "code": "ARTIFACT_TIMEOUT"}
+                raise AssertionError(f"Unexpected call (should not retry video): {args}")
+
+            rc, out, _ = self._run_main_with_fake_cli(
+                ["-n", VALID_UUID, "-f", "focus", "--only", "video", "--delay", "0"],
+                fake_run,
+                state_dir,
+            )
+            self.assertEqual(rc, 1)
+            self.assertFalse(any(c[:2] == ["artifact", "retry"] for c in calls))
+            payload = json.loads(out.split("{\n", 1)[1].rsplit("}", 1)[0].join(["{\n", "}"]))
+            self.assertIn("audio-wait-before-video", payload["failures"])
+
 
 if __name__ == "__main__":
     unittest.main()

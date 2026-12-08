@@ -302,6 +302,23 @@ def wait_for_audio_completion(
     return True
 
 
+def find_active_audio_ids(artifacts: list[dict]) -> list[str]:
+    """Return unique in-progress/pending audio artifact IDs from the raw inventory."""
+    seen: set[str] = set()
+    active: list[str] = []
+    for art in artifacts:
+        art_id = str(art.get("id") or "")
+        if (
+            (art.get("type_id") or "").lower() == "audio"
+            and str(art.get("status") or "").lower() in ("in_progress", "pending")
+            and art_id
+            and art_id not in seen
+        ):
+            seen.add(art_id)
+            active.append(art_id)
+    return active
+
+
 def load_manifest(state_dir: Path, nb: str) -> dict:
     path = state_dir / f"{nb}.manifest.json"
     if path.is_file():
@@ -982,35 +999,42 @@ def main() -> int:
         existing_map = classify_existing(existing_list, recorded_ids=recorded_ids)
 
         print(f"==> [3/4] Dispatching Studio artifacts (pacing={args.delay}s)...")
-        dispatched_audio_id: str | None = None
-        audio_wait_required = False
         wants_video = "video" in target_keys
-        existing_audio = existing_map.get("audio")
-        if existing_audio and str(existing_audio.get("status") or "").lower() in (
-            "in_progress",
-            "pending",
-        ):
-            dispatched_audio_id = str(existing_audio.get("id") or "") or None
-            audio_wait_required = True
+        pending_audio_ids: list[str] = find_active_audio_ids(existing_list)
+        missing_audio_id = False
         fingerprint_candidates: dict[str, str] = {}
         generated_keys: set[str] = set()
         generated_ids_by_key: dict[str, str] = {}
         retried_ids_by_key: dict[str, str] = {}
 
-        def sync_audio_wait_from_inventory() -> None:
-            nonlocal dispatched_audio_id, audio_wait_required
-            if not wants_video:
-                return
-            current_audio = existing_map.get("audio")
-            if current_audio and str(current_audio.get("status") or "").lower() in (
-                "in_progress",
-                "pending",
-            ):
-                dispatched_audio_id = str(current_audio.get("id") or "") or None
-                audio_wait_required = True
+        def add_pending_audio(art_id: str | None) -> None:
+            nonlocal missing_audio_id
+            if art_id:
+                if art_id not in pending_audio_ids:
+                    pending_audio_ids.append(art_id)
+                missing_audio_id = False
             else:
-                dispatched_audio_id = None
-                audio_wait_required = False
+                missing_audio_id = True
+
+        def wait_all_pending_audio(next_action: str) -> bool:
+            nonlocal missing_audio_id
+            if missing_audio_id and not pending_audio_ids:
+                return wait_for_audio_completion(
+                    cli, nb, None, args.audio_wait_timeout, next_action
+                )
+            for aid in list(pending_audio_ids):
+                if not wait_for_audio_completion(
+                    cli, nb, aid, args.audio_wait_timeout, next_action
+                ):
+                    return False
+                pending_audio_ids.remove(aid)
+            missing_audio_id = False
+            return True
+
+        def sync_audio_wait_from_inventory() -> None:
+            nonlocal missing_audio_id
+            pending_audio_ids[:] = find_active_audio_ids(existing_list)
+            missing_audio_id = False
 
         def record_accepted_generation(key: str, art_id: str) -> None:
             generated_keys.add(key)
@@ -1027,12 +1051,13 @@ def main() -> int:
             out: dict | str,
             pre_dispatch_ids: set[str],
         ) -> tuple[bool, dict | None]:
-            nonlocal existing_list, existing_map, dispatched_audio_id, audio_wait_required
+            nonlocal existing_list, existing_map
             ok_check, refreshed_list = fetch_artifacts(cli, nb)
             if not ok_check:
                 return False, None
             existing_list = refreshed_list
             existing_map = classify_existing(existing_list, recorded_ids=recorded_ids)
+            sync_audio_wait_from_inventory()
             task_id = extract_created_id(out)
             recovered: dict | None = None
             if task_id:
@@ -1054,16 +1079,11 @@ def main() -> int:
             if recovered is not None:
                 rec_id = str(recovered.get("id") or "")
                 record_accepted_generation(key, rec_id)
-                if key == "audio" and wants_video:
+                if key == "audio":
                     rec_status = str(recovered.get("status") or "").lower()
                     if rec_status in ("in_progress", "pending"):
-                        dispatched_audio_id = rec_id or None
-                        audio_wait_required = True
-                    else:
-                        sync_audio_wait_from_inventory()
+                        add_pending_audio(rec_id or None)
                 return True, recovered
-            if key == "audio" and wants_video:
-                sync_audio_wait_from_inventory()
             return True, None
 
         for key, cmd_args in specs:
@@ -1108,26 +1128,18 @@ def main() -> int:
                             recorded_fingerprints_by_id[art_id] = prev_fingerprint
                         else:
                             recorded_fingerprints.pop(key, None)
-                    if key == "audio" and status in ("in_progress", "pending") and wants_video:
-                        dispatched_audio_id = art_id or None
-                        audio_wait_required = True
+                    if key == "audio" and status in ("in_progress", "pending"):
+                        add_pending_audio(art_id or None)
                     continue
                 if status == "failed" and art_id:
                     if (
                         key == "video"
-                        and audio_wait_required
+                        and (pending_audio_ids or missing_audio_id)
                         and not args.no_wait_audio
+                        and not wait_all_pending_audio("retrying video")
                     ):
-                        if not wait_for_audio_completion(
-                            cli,
-                            nb,
-                            dispatched_audio_id,
-                            args.audio_wait_timeout,
-                            "retrying video",
-                        ):
-                            failures.append("audio-wait-before-video")
-                            continue
-                        audio_wait_required = False
+                        failures.append("audio-wait-before-video")
+                        continue
                     # Comment 8: Check retry result and fall back to fresh generation if retry fails
                     print(f"  [RETRY] {key}: retrying failed artifact {art_id}")
                     rc_retry, retry_out = cli.run(["artifact", "retry", art_id, "-n", nb, "--json"])
@@ -1140,9 +1152,8 @@ def main() -> int:
                         ):
                             fingerprint_candidates[key] = art_id
                         persist_manifest()
-                        if key == "audio" and wants_video:
-                            dispatched_audio_id = art_id
-                            audio_wait_required = True
+                        if key == "audio":
+                            add_pending_audio(art_id)
                         continue
                     print(
                         f"  [WARN] retry failed for {key} (rc={rc_retry}: {retry_out}); "
@@ -1150,34 +1161,22 @@ def main() -> int:
                         file=sys.stderr,
                     )
 
-            if key == "audio" and audio_wait_required:
-                if not wait_for_audio_completion(
-                    cli,
-                    nb,
-                    dispatched_audio_id,
-                    args.audio_wait_timeout,
-                    "starting replacement audio",
-                ):
-                    failures.append("audio-wait-before-audio")
-                    continue
-                audio_wait_required = False
-                dispatched_audio_id = None
+            if (
+                key == "audio"
+                and (pending_audio_ids or missing_audio_id)
+                and not wait_all_pending_audio("starting replacement audio")
+            ):
+                failures.append("audio-wait-before-audio")
+                continue
 
             if (
                 key == "video"
-                and audio_wait_required
+                and (pending_audio_ids or missing_audio_id)
                 and not args.no_wait_audio
+                and not wait_all_pending_audio("dispatching video")
             ):
-                if not wait_for_audio_completion(
-                    cli,
-                    nb,
-                    dispatched_audio_id,
-                    args.audio_wait_timeout,
-                    "dispatching video",
-                ):
-                    failures.append("audio-wait-before-video")
-                    continue
-                audio_wait_required = False
+                failures.append("audio-wait-before-video")
+                continue
 
             if key == "table-report" and args.try_native_table:
                 # Comment 10: Only fall back to custom report on the unsupported-operation error
@@ -1213,10 +1212,6 @@ def main() -> int:
                     "generating custom tabular report..."
                 )
 
-            if key == "audio" and wants_video:
-                # Do not let a previous audio ID mask an accepted generation whose ID is missing.
-                dispatched_audio_id = None
-                audio_wait_required = True
             wait_inline = (
                 key == "audio"
                 and wants_video
@@ -1283,9 +1278,8 @@ def main() -> int:
             if rc == 0:
                 created_id = extract_created_id(out)
                 record_accepted_generation(key, created_id)
-                if key == "audio" and wants_video:
-                    dispatched_audio_id = created_id or None
-                    audio_wait_required = not wait_inline
+                if key == "audio" and wants_video and not wait_inline:
+                    add_pending_audio(created_id or None)
                 print(f"  [OK] {key}: {out if isinstance(out, dict) else str(out)[:120]}")
             elif recovered_from_listing is not None:
                 rec_id = str(recovered_from_listing.get("id") or "")
@@ -1323,7 +1317,13 @@ def main() -> int:
             elif key in retried_ids_by_key:
                 art = retried_artifacts.get(key)
             else:
-                art = final_map.get(key)
+                continue
+            if (
+                key == "video"
+                and not args.no_wait_audio
+                and ("audio-wait-before-video" in failures or pending_audio_ids or missing_audio_id)
+            ):
+                continue
             if art and (art.get("status") or "").lower() == "failed" and art.get("id"):
                 art_id = str(art["id"])
                 print(f"  [FINAL-RETRY] {key}: retrying newly failed artifact {art_id}...")
