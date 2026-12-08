@@ -15,12 +15,12 @@ evals:
 
 Converts documents, spreadsheets, presentations, web pages, images, audio, email (`.msg`), ebooks (`.epub`), archives (`.zip`), Jupyter notebooks (`.ipynb`), and URLs (including YouTube transcripts and Wikipedia) into LLM-ready Markdown through Microsoft's `markitdown` CLI/API and the TypeScript wrapper `Tools/Markitdown.ts`.
 
-`Tools/Markitdown.ts` uses `Bun.spawnSync` with argument arrays, refuses accidental output overwrites without `--overwrite`, preserves relative subdirectory structure in recursive batch runs, supports `--dry-run` planning and `--json` output, and extracts Python cells from `.ipynb` notebooks via `--code-only`.
+`Tools/Markitdown.ts` uses `Bun.spawn` with argument arrays, refuses accidental output overwrites and symlink escapes without `--overwrite`, confines batch writes to `<outputDir>`, blocks SSRF/metadata URLs and redirects, preserves relative subdirectory structure in recursive batch runs, supports `--dry-run` planning and `--json` output, and extracts Python cells from `.ipynb` notebooks via `--code-only`.
 
 ## Ideal State
 
 - Every requested file, URL, stdin stream, or directory converts to structure-preserving Markdown (headings, lists, tables, links) without clobbering existing outputs or leaking credentials.
-- Single outputs of 200 lines or fewer print inline when no `-o` path is specified; larger or saved outputs report their target path, line count, and any extraction warnings (such as empty image-only PDFs).
+- Single outputs of 200 lines or fewer print inline when no `-o` path is specified; larger or saved outputs report their target path, line count, and any extraction warnings, while empty PDFs exit 1 before writing.
 - Environment issues (missing `markitdown`, missing `ffmpeg` for audio, or `magika`/`dotenv` `.env` permission traps) are diagnosed upfront via `Tools/Markitdown.ts doctor`.
 
 ## Intent Routing

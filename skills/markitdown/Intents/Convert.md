@@ -22,8 +22,8 @@ A single local file, HTTP/HTTPS URL, or stdin stream converted into clean Markdo
 ## Safety gates
 
 - **Overwrite and symlink protection.** If the target `-o <path>` already exists on disk, `Tools/Markitdown.ts convert` exits 3 unless `--overwrite` is explicitly passed after user confirmation; symlink destinations are always refused.
-- **Credential and endpoint safety.** URLs with embedded credentials (`user:pass@host`) or cloud metadata hosts are rejected (exit 2), and `--docintel` requires an `https://` endpoint before forwarding `AZURE_DOCUMENT_INTELLIGENCE_KEY`.
-- **Image-only or encrypted PDFs.** When `.pdf` conversion returns empty text, surface the warning and ask before routing to Azure Document Intelligence (`--docintel`) or OCR.
+- **Credential and endpoint safety.** URLs with embedded credentials (`user:pass@host`) or private, loopback, link-local, or cloud metadata hosts/redirects are rejected (exit 2), and `--docintel` requires an `https://` endpoint before forwarding `AZURE_DOCUMENT_INTELLIGENCE_KEY`.
+- **Image-only or encrypted PDFs.** When `.pdf` conversion returns empty text, `Tools/Markitdown.ts convert` exits 1 before writing `-o` so existing files are not clobbered; surface the extraction error and ask before routing to Azure Document Intelligence (`--docintel`) or OCR.
 
 ## Tool contract
 

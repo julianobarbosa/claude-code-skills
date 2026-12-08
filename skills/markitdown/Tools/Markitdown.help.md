@@ -50,5 +50,5 @@ Converts matching files in `<inputDir>` into `<outputDir>` concurrently while pr
 |------|---------|
 | `0` | Success |
 | `1` | Conversion, timeout, runtime, or doctor check failure |
-| `2` | Invalid arguments, missing input, disallowed URL credentials/metadata host, or non-HTTPS Document Intelligence endpoint |
-| `3` | Output file already exists without `--overwrite` or destination is a symlink |
+| `2` | Invalid arguments, missing input, disallowed URL (credentials, private/loopback/metadata host or redirect), non-Python notebook with `--code-only`, or non-HTTPS Document Intelligence endpoint |
+| `3` | Single-file `convert` output already exists without `--overwrite` or destination is a symlink (in `batch`, existing outputs are skipped and destination refusals record failed items with exit `1`) |
