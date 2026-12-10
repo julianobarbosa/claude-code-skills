@@ -1,0 +1,21 @@
+[package]
+name = "senhasegura-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Rust CLI and stdio MCP server for Senhasegura (Segura) A2A API discovery, custody-safe PAM operations, DSM, MySafe, and Certificate Manager"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+zeroize = { version = "1", features = ["derive"] }

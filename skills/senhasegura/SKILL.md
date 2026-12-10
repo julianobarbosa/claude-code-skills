@@ -1,118 +1,85 @@
 ---
 name: senhasegura
-description: Senhasegura PAM platform integration — A2A OAuth 2.0, PAM Core credentials, SSH key rotation, DSM CLI for CI/CD, External Secrets Operator (Kubernetes), MySafe, and a runnable MCP server. USE WHEN senhasegura, segura, A2A application, DSM CLI, runb, MySafe, ExternalSecret + senhasegura, OAuth client_credentials for PAM, credential custody release, /iso/coe/senha endpoint, SCIM provisioning. NOT FOR HashiCorp Vault, AWS Secrets Manager, Azure Key Vault, GCP Secret Manager, 1Password, or generic OAuth 2.0 flows (use those directly).
+version: 1.0.0
+description: "Senhasegura (Segura) PAM, A2A, DSM, MySafe, and Certificate Manager API integration with Rust CLI, offline API catalog, Rust MCP server, workflows, samples, and security best practices. USE WHEN senhasegura, segura, A2A API, PAM Core, DSM CLI, runb, MySafe, ExternalSecret senhasegura, /iso/coe/senha, /api/v2/pam, custody release, senhasegura-rs, senhasegura MCP, SCIM. NOT FOR HashiCorp Vault, AWS Secrets Manager, Azure Key Vault, 1Password, or generic OAuth 2.0."
+metadata:
+  short-description: "Senhasegura (Segura) API integration in Rust: offline API catalog, custody-safe CLI, MCP server, workflows, and samples."
+evals:
+  deterministic:
+    - command: "bun test ./skills/Senhasegura/Tools/Senhasegura.test.ts"
+      falsifier: "any senhasegura-rs offline catalog search, HTTPS check, or write/delete safety gate test fails"
+    - command: "CARGO_TARGET_DIR=$HOME/.local/share/senhasegura-rs/target cargo test --offline --manifest-path skills/Senhasegura/Tools/senhasegura-rs/Cargo.toml"
+      falsifier: "any Rust unit or loopback mock integration test (token cache, 429 retry, custody release, MCP stdio) fails"
+    - command: "bun LIFEOS/TOOLS/IntentLint.ts skills/Senhasegura --strict"
+      falsifier: "IntentLint exits nonzero for missing routes, invalid intent anatomy, or missing contents lines"
 ---
 
 # Senhasegura
 
 **Skill Type:** Library/API Reference (Type 1) + Data Fetching (Type 3).
 
-Practical integration guide for the senhasegura (Segura) Privileged Access Management platform. Covers A2A OAuth 2.0 auth, PAM Core credential and SSH key APIs, DevOps Secret Manager (DSM) for CI/CD, External Secrets Operator for Kubernetes, MySafe, and an opt-in MCP server.
+Rust-first integration suite for the **Senhasegura (Segura)** Privileged Access Management platform based on <https://docs.senhasegura.io/docs/about-senhasegura-apis>. Pairs a compiled Rust CLI and native stdio MCP server (`Tools/senhasegura-rs`, invoked via `Tools/Senhasegura.ts`) with an offline v1/v2 API catalog, custody-safe PAM operations, OAuth 2.0 token caching, runnable Rust SDK examples (`Samples/rust-sdk/`), and CI/CD + Kubernetes ESO workflows.
 
-## Voice Notification (on invocation)
+## Ideal State
 
-```bash
-curl -s -X POST http://localhost:31337/notify \
-  -H "Content-Type: application/json" \
-  -d '{"message": "Running the Senhasegura skill"}' \
-  > /dev/null 2>&1 &
-```
+- Every Senhasegura API endpoint (`/iso/*`, `/api/*`, `/api/v2/*`), required A2A authorization scope, and custody rule is verified against `Tools/Senhasegura.ts catalog-search` and `References/ApiCatalog.md` before calling or writing code.
+- Live calls and generated Rust/CI/Kubernetes artifacts enforce read-only defaults, explicit write/delete gates, automatic PAM custody release (`DELETE /iso/pam/credential/custody/{id}` or v2 `checkin`), `expires_in - 60s` token caching, `zeroize`-backed secret masking, and production TLS CA verification.
 
-## Workflow Routing
+## Intent Routing
 
-| Trigger | Workflow |
-|---------|----------|
-| "set up A2A", "create senhasegura application", first-time OAuth client | `Workflows/SetupA2A.md` |
-| "sync secrets to Kubernetes", ESO + senhasegura DSM | `Workflows/SyncKubernetesSecrets.md` |
-| "rotate password", schedule rotation, Executions module | `Workflows/RotatePasswords.md` |
-| "fetch secrets in pipeline", DSM `runb` in CI/CD | `Workflows/InjectCiCdSecrets.md` |
-| "register SSH key", manage SSH key rotation | `Workflows/RegisterSshKey.md` |
+| Intent | Trigger | File |
+|---|---|---|
+| **DiscoverApi** | "find senhasegura endpoint", "catalog-search", "v2 PAM API", "MySafe/DSM/Cert endpoint" | `Intents/DiscoverApi.md` |
+| **CallApi** | "call senhasegura", "get password", "release custody", "list credentials", "auth status" | `Intents/CallApi.md` |
+| **ManageSecrets** | "setup A2A", "sync secrets to Kubernetes", "ESO", "dsm runb", "rotate password/SSH key" | `Intents/ManageSecrets.md` |
+| **BuildRustIntegration** | "integrate senhasegura in Rust", "custody guard in Rust", "senhasegura Rust SDK" | `Intents/BuildRustIntegration.md` |
+| **RunMcpServer** | "senhasegura MCP", "run MCP server", "configure Claude Code MCP for senhasegura" | `Intents/RunMcpServer.md` |
 
-## Reference Routing
+| Resource / Reference | Read when | File |
+|---|---|---|
+| **API Catalog (v1 & v2)** | Checking A2A, PAM Core v1/v2, Platform, DSM, MySafe, Certificate Manager, SCIM, and Dashboards endpoints | `References/ApiCatalog.md` |
+| **Authentication** | Setting up OAuth 2.0, token caching, A2A IP egress rules, AWS Signature, or migrating OAuth 1.0 | `References/Authentication.md` |
+| **Security Best Practices** | Reviewing least-privilege A2A scoping, RAII custody invariants, Rust memory zeroization, TLS pinning, and audit logs | `References/SecurityBestPractices.md` |
+| **DSM & Kubernetes (ESO)** | Running `dsm runb`, configuring `mapping.json`, or deploying `SecretStore` / `ExternalSecret` | `References/DsmAndKubernetes.md` |
+| **Rust SDK Guide** | Writing async Rust clients (`reqwest` + `rustls`, `zeroize`, `with_password`, `ETag`/`If-Match`, `429` backoff) | `References/RustSdk.md` |
+| **Troubleshooting** | Diagnosing `401`/`403`/`IP not allowed`, custody deadlocks, ESO errors, or `429` throttling | `References/Troubleshooting.md` |
+| **CLI Reference** | Inspecting subcommands, safety flags, env vars, and exit codes of `Tools/Senhasegura.ts` | `Tools/Senhasegura.help.md` |
+| **Skill Setup** | Building `senhasegura-rs` and configuring `SENHASEGURA_*` env vars | `Setup.md` |
+| **Samples Library** | Adapting runnable Rust SDK binaries (`Samples/rust-sdk/`), CI/CD pipelines (`Samples/ci-cd/`), Kubernetes ESO manifests (`Samples/kubernetes/`), or DSM configs (`Samples/dsm/`) | `Samples/` |
 
-| Topic | File |
-|-------|------|
-| OAuth 2.0 flow, A2A application creation, token caching | `Authentication.md` |
-| PAM Core endpoints — credentials, custody, SSH keys | `PamApi.md` |
-| DSM CLI, runb, mapping.json, External Secrets Operator | `Dsm.md` |
-| MySafe, Python/TypeScript clients, CI/CD pipeline templates | `Integrations.md` |
-| Errors, debug mode, rate limits, common failure modes | `Troubleshooting.md` |
-| MCP server (opt-in Claude Code integration) | `References/McpIntegration.md` + `Tools/SenhaseguraMcpServer.ts` |
-| Legacy OAuth 1.0 reference | `References/OAuth1Legacy.md` |
-| Python SDK reference (PAI standard is TypeScript+Bun) | `References/PythonSdk.md` |
+## Data & Config
+
+Personal config and non-secret environment defaults live in `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Senhasegura/` (read at run time), while Cargo build artifacts (`target/`), compiled `senhasegura-rs` binary (`bin/`), and `0600` token cache (`token-cache.json`) stay outside git under `$XDG_DATA_HOME/senhasegura-rs` (`$SENHASEGURA_DATA_DIR`). Credentials (`SENHASEGURA_URL`, `SENHASEGURA_CLIENT_ID`, `SENHASEGURA_CLIENT_SECRET`) stay in `~/.claude/.env`, CI secret stores, or a `chmod 600` `~/.senhasegura/config.yaml` — never inside the skill directory.
 
 ## Gotchas
 
-These are non-obvious senhasegura behaviors that bite users. Add new entries as they're discovered.
+- **2026-07-03 — `/iso/coe/senha` auto-locks custody:** `GET /iso/coe/senha?credentialId=N` puts the credential into custody; failing to call `DELETE /iso/pam/credential/custody/N` (or v2 `POST /api/v2/pam/credentials/N/checkin`) deadlocks concurrent jobs. Always use `pam with-password` or `with_password(...)`.
+- **2026-07-03 — Token TTL & scope freezing:** OAuth 2.0 tokens (`3600s` TTL) freeze A2A permissions at issuance and should refresh at `expires_in - 60s` rather than on `401` retry storms; run `auth token --refresh` after changing console A2A permissions.
+- **2026-07-03 — Mixed `/iso/`, `/api/`, and `/api/v2/` paths:** `/iso/coe/senha` and `/iso/oauth2/token` use `/iso/`, `/api/pam/credential/{id}` returns metadata only (no password), Certificate Manager uses `/api/certificate/*`, and Segura 4.2+ canonical resources use `/api/v2/pam/*` and `/api/v2/platform/devices`.
+- **2026-07-03 — Egress NAT IP allowlisting:** A2A IP restrictions evaluate the HTTP source IP arriving at senhasegura (Kubernetes cluster NAT or CI runner egress, not pod IP). Mismatches cause `IP not allowed` or ESO `could not get provider client`.
+- **2026-07-03 — `dsm runb` `.runb.vars` and `--tool-name`:** `dsm runb` writes `.runb.vars` in `cwd` (run inside `mktemp -d` or set `SENHASEGURA_SECRETS_FILE`), and `--tool-name` (`github`, `azure-devops`, `gitlab`, `linux`) must match the CI runner or log masking fails.
+- **2026-07-03 — ESO exact provider casing:** In `SecretStore`/`ClusterSecretStore`, provider key `senhasegura` must be lowercase and `module: DSM` must be uppercase, or ESO fails silently with `provider not found`.
 
-| # | Gotcha |
-|---|--------|
-| 1 | `GET /iso/coe/senha?credentialId=N` **auto-locks the credential into custody.** You MUST `DELETE /iso/pam/credential/custody/N` after, or the credential is held until manual release. Concurrent jobs deadlock on the second fetch. |
-| 2 | OAuth 2.0 access token TTL is 3600s. Cache and refresh **at expiry minus 60s buffer**, not on 401 retry. 401 retry storms hammer the IDP and trigger rate limits. |
-| 3 | `/iso/coe/senha` is the **legacy A2A v1 password retrieval path**; `/api/pam/credential/{id}` returns metadata only. The legacy path is current — do not refactor it away. |
-| 4 | A2A authorization IP restriction is matched against the **HTTP source IP as seen by senhasegura** — for Kubernetes, that's the egress NAT, not the pod IP. Whitelist the cluster egress. ESO failures surface as a generic "could not get provider client". |
-| 5 | DSM `runb` writes secrets to `.runb.vars` in the **current working directory**. If cwd is the repo root, it can be accidentally committed. Always run from a tmpdir or set `SENHASEGURA_SECRETS_FILE=/tmp/runb.$$.vars`. |
-| 6 | External Secrets Operator provider key is `senhasegura` (lowercase) and module is `DSM` (uppercase). Mixed case = silent provider-not-found; ESO just fails to reconcile with no clear error. |
-| 7 | `dsm runb --tool-name <X>` accepts `github`, `azure-devops`, `gitlab`, `linux`. Using `linux` outside Linux containers (Windows runners, unspecified) prevents masking of secret values in CI logs — secrets leak into log output. |
-| 8 | The Python and TypeScript clients in `References/` do **not** auto-release custody on raw `getPassword`. Use the provided `withPassword(...)` / `password_context(...)` helpers, which wrap try/finally. |
-| 9 | The token endpoint is `/iso/oauth2/token` — note `/iso/`, not `/api/`. Senhasegura's path scheme mixes `/iso/` (legacy/console) and `/api/` (newer REST) inconsistently. |
-| 10 | Most enterprise installs use internal CAs. Reach for `ignoreSslCertificate: true` / `SENHASEGURA_INSECURE: true` only for local debugging. The proper path is mounting the CA bundle into ESO via the `ca` field. |
+## Examples
 
-## Quick Reference
-
-```bash
-# 1. Get token (1h TTL)
-TOKEN=$(curl -s -X POST "$SENHASEGURA_URL/iso/oauth2/token" \
-  -d "grant_type=client_credentials" \
-  -d "client_id=$SENHASEGURA_CLIENT_ID" \
-  -d "client_secret=$SENHASEGURA_CLIENT_SECRET" | jq -r '.access_token')
-
-# 2. List credentials
-curl -H "Authorization: Bearer $TOKEN" "$SENHASEGURA_URL/api/pam/credential"
-
-# 3. Get password (auto-locks custody — see Gotcha #1)
-curl -H "Authorization: Bearer $TOKEN" \
-  "$SENHASEGURA_URL/iso/coe/senha?credentialId=123"
-
-# 4. Release custody (REQUIRED after step 3)
-curl -X DELETE -H "Authorization: Bearer $TOKEN" \
-  "$SENHASEGURA_URL/iso/pam/credential/custody/123"
-
-# 5. DSM secret fetch via CLI
-dsm runb --tool-name github \
-  --application my-app --system production --environment prod
-source .runb.vars && rm -f .runb.vars
+**Example 1: Offline endpoint discovery and custody-safe password check**
+```
+User: "Find the PAM custody checkout endpoint and safely verify credential 123"
+→ DiscoverApi runs `bun skills/Senhasegura/Tools/Senhasegura.ts catalog-search --query "custody senha" --module pam`
+→ CallApi runs `bun skills/Senhasegura/Tools/Senhasegura.ts pam with-password 123`
+→ Checks out `/iso/coe/senha`, immediately releases custody via `DELETE /iso/pam/credential/custody/123`, and reports `[REDACTED]` + `custody_released: true`
 ```
 
-## Environment Variables
-
-```bash
-SENHASEGURA_URL="https://senhasegura.example.com"
-SENHASEGURA_CLIENT_ID="oauth2-client-id"
-SENHASEGURA_CLIENT_SECRET="oauth2-client-secret"
-
-# DSM CLI optionals
-SENHASEGURA_CONFIG_FILE="/path/to/config.yaml"
-SENHASEGURA_MAPPING_FILE="/path/to/mapping.json"
-SENHASEGURA_SECRETS_FILE="/tmp/runb.$$.vars"   # don't write into repo root
-SENHASEGURA_TIMEOUT="30"
-# SENHASEGURA_INSECURE — local debug only; mount the CA bundle in prod
+**Example 2: Build a Rust service with OAuth 2.0 caching and RAII custody release**
+```
+User: "Write a Rust worker that reads a PAM database password safely and handles 429 throttling"
+→ BuildRustIntegration reads `References/RustSdk.md` and `Samples/rust-sdk/src/bin/custody_password.rs`
+→ Ships async `SenhaseguraSdk` client using `rustls-tls`, `SecretString` (`zeroize`), `expires_in - 60s` token cache, `with_password`, and `Retry-After` backoff
 ```
 
-## Documentation Links
-
-- [Official documentation](https://docs.senhasegura.io/docs)
-- [A2A module](https://docs.senhasegura.io/docs/a2a)
-- [DSM module](https://docs.senhasegura.io/docs/devops-secret-manager)
-- [PAM Core API reference](https://docs.senhasegura.io/docs/api-a2a-pam-core)
-- [DSM CLI on GitHub](https://github.com/senhasegura/dsmcli)
-- [External Secrets Operator — senhasegura provider](https://external-secrets.io/latest/provider/senhasegura-dsm/)
-
-## Execution Log
-
-Append after every workflow run:
-
-```bash
-echo '{"ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'","skill":"Senhasegura","workflow":"WORKFLOW_USED","input":"8_WORD_SUMMARY","status":"ok|error","duration_s":SECONDS}' \
-  >> ~/.claude/PAI/MEMORY/SKILLS/execution.jsonl
+**Example 3: Wire Kubernetes External Secrets Operator to DSM**
+```
+User: "Sync DSM secrets into Kubernetes without hardcoding creds or disabling TLS"
+→ ManageSecrets uses `Samples/kubernetes/SecretStoreExample.yaml` and `ExternalSecretExample.yaml`
+→ Enforces lowercase `senhasegura` + uppercase `DSM`, mounted enterprise CA bundle, egress NAT IP allowlist, and `resourceNames` pod RBAC
 ```
