@@ -25,12 +25,12 @@ A repository-native environment blueprint and, when implementation is requested,
 
 ## Inputs
 
-Read the consuming repository's instructions, questionnaire/input schema, relevant decisions, source environment and selected platform/hub roots. Inspect each relevant `.env.tpl` as a list of required references; compare its vault, item and field names with the selected source and target items without putting resolved values in the blueprint. The inventory points to conventional locations without reading their contents. Read `References/Blueprint.md` for the ownership map.
+Read the consuming repository's instructions, questionnaire/input schema, relevant decisions, source environment and selected platform/hub roots. Inspect each relevant `.env.tpl` as a list of required references. The inventory points to conventional locations without reading 1Password item contents; the operator owns item-field comparison and reconciliation. Read `References/Blueprint.md` for the ownership map.
 
 ## Safety gates
 
 - Resolve workload scope and baseline class before source changes. Production eligibility follows the repository's explicit policy, never a development example.
-- Treat a 1Password item clone/update as an operator-owned secret write. Obtain explicit confirmation before touching the vault; do not resolve secret values into terminal output, logs, Git, or the blueprint. If the target item already exists, reconcile it field-by-field instead of replacing its sandbox-specific values.
+- Treat a 1Password item create/update as an operator-owned secret write. Obtain explicit confirmation before touching the vault; do not resolve secret values into terminal output, logs, Git, or the blueprint. If the target item already exists, reconcile it field-by-field instead of replacing its target-specific values.
 - Network allocations use the repository's ledger and authorized overlap probe. Shared resource groups are enumerated before cloud operations; existing ownership determines whether a resource is consumed, vended or imported.
 - Execute only repository-approved validation/plan commands whose effects are understood. Applies, first-time backend creation and other live writes belong in the operator handoff.
 
@@ -44,17 +44,13 @@ Exit 0 means an inventory was produced, not that the target exists in Azure. Exi
 
 ### Target 1Password item (operator-owned)
 
-First classify the source fields and confirm the target item is absent. Prefer creating a target item and adding only reviewed values; a direct clone is appropriate only when every source field is explicitly approved for reuse. The 1Password CLI supports cloning through a direct JSON pipe; if that path is approved, redirect command output so item contents are not displayed:
+The operator owns all 1Password item reads and writes. Do not clone or bulk-copy a source item. Compare source fields against every target `.env.tpl` reference, then create the target item from only reviewed fields or reconcile an existing target field-by-field. Update each target `.env.tpl` reference to the intended target vault, item and field; matching labels alone do not establish that a reference points to the target item.
 
-```bash
-set -o pipefail
-op item get "$SOURCE_ITEM" --vault "$VAULT" --format json |
-  op item create --vault "$VAULT" --title "$TARGET_ITEM" - >/dev/null
-```
+One operator owns a target item's creation or reconciliation at a time. Confirm the target item is absent immediately before creating it and that no other operator is creating or updating it. Afterward, verify the intended target item is unique and every target reference resolves to it. For an existing item, serialize field updates and verify the final item and all references after the complete reconciliation. If any step fails or is interrupted, keep consumers disabled and do not report the item reconciled until an operator completes a fresh comparison and read-back. Confirm reference resolution without printing values.
 
-If the target already exists, do not rerun the create command. Compare field labels and types with all target `.env.tpl` references, then update only reviewed fields using the approved 1Password interface. Confirm reference resolution without printing values. For each source value, record only its disposition: **shared and verified**, **target-specific and replaced**, **newly minted for target**, or **unresolved with owner**. Pipeline IDs, Entra object IDs, subscription/resource IDs and service endpoints need target-scope verification; app-issued credentials must be minted separately for the target, not copied and left in place. Retain unrelated extra fields unless their owner approves removal.
+For each source value, record only its disposition: **shared and verified**, **target-specific and replaced**, **newly minted for target**, or **unresolved with owner**. Pipeline IDs, Entra object IDs, subscription/resource IDs and service endpoints need target-scope verification; app-issued credentials must be minted separately for the target, not copied and left in place. Retain unrelated extra fields unless their owner approves removal.
 
-The command is an operator handoff, not a skill action. The skill does not read, clone, edit or delete 1Password items itself.
+Item comparison and reconciliation are operator handoffs, not skill actions. The skill does not read, clone, edit or delete 1Password items itself.
 
 ### Intent-to-Flag Mapping
 
